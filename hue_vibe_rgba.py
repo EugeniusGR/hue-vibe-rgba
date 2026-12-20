@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 EugeniusGR
 """Hue Vibe RGBA: a small desktop remote for the WiZ bulbs on the local network."""
+import base64
 import fcntl
 import glob
 import json
@@ -11,15 +12,19 @@ import random
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 from collections import deque
 
 import numpy as np
 
 from PyQt6.QtCore import (QObject, QPointF, QProcess, QRectF, QSettings, QSize, Qt, QTimer,
                           QEvent, QVariantAnimation, pyqtSignal)
+from PyQt6.QtDBus import QDBus, QDBusConnection, QDBusMessage
 from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter,
                          QPainterPath, QPen, QPixmap, QRadialGradient)
 from PyQt6.QtNetwork import (QAbstractSocket, QHostAddress, QLocalServer, QLocalSocket,
@@ -290,6 +295,7 @@ class PcRgb(QObject):
 
     message = pyqtSignal(str)
     found = pyqtSignal(list)  # [(key, name)] once the PC's lights are known
+    painted = pyqtSignal(list)  # [(name, (r, g, b))] as sent; None for a light's own look
     PERIPHERALS = {5, 6, 7, 8, 9, 10}  # keyboard, mouse, mat, headset, stand, gamepad
     OWN_PORT = 6743
 
@@ -501,6 +507,8 @@ class PcRgb(QObject):
                 color = own.get(key) or (frame[n % 2] if frame else (0, 0, 0))
                 colors += bytes((*color, 0)) * size
             self._colors(device, colors)
+        self.painted.emit([(name, own.get(key) or (frame[n % 2] if frame else None))
+                           for n, (key, name, _, _) in enumerate(units)])
 
     def _give_back(self, devices):
         for device in devices:
@@ -738,6 +746,175 @@ def mood_blend(energy, cheer):
     return calm + (lively - calm) * energy
 
 
+def clip_palette(pixels):
+    """The one or two colors that stand out in some pixels (N x 3), or None if it is all dark."""
+    pixels = pixels.reshape(-1, 3).astype(float)
+    high, low = pixels.max(1), pixels.min(1)
+    lit = high > 40
+    if lit.mean() < 0.03:
+        return None
+    pixels, high, low = pixels[lit], high[lit], low[lit]
+    spread = np.maximum(high - low, 1e-6)
+    r, g, b = pixels.T
+    hue = np.where(high == r, (g - b) / spread % 6,
+                   np.where(high == g, (b - r) / spread + 2, (r - g) / spread + 4)) * 60 % 360
+    weight = (spread / high) ** 2 * high / 255  # vivid, bright areas count most
+    if weight.mean() < 0.02:  # black and white
+        return [(255, 255, 255)]
+    bins = np.bincount((hue // 10).astype(int) % 36, weight, 36)
+    bins = bins + (np.roll(bins, 1) + np.roll(bins, -1)) / 2
+    apart = np.abs((np.arange(36) - bins.argmax() + 18) % 36 - 18) >= 5
+    peaks = [int(bins.argmax())]
+    if (bins * apart).max() > 0.25 * bins.max():
+        peaks.append(int((bins * apart).argmax()))
+    colors = []
+    for peak in peaks:
+        near = np.abs((hue - peak * 10 - 5 + 180) % 360 - 180) < 20
+        color = (pixels[near] * weight[near, None]).sum(0) / weight[near].sum()
+        top = color.max()
+        colors.append(tuple(float(max(0.0, 255 - (top - c) * 255 / top * 1.6)) for c in color))
+    return colors
+
+
+def moving_box(motion):
+    """Where the video is: the block of rows and columns in which most is changing."""
+    moving = motion > 10
+    if moving.mean() < 0.02:
+        return None
+
+    def stretch(share):
+        busy, middle = share > 0.35 * share.max(), int(share.argmax())
+        first = last = middle
+        while first > 0 and busy[max(0, first - 3):first].any():  # step over small gaps
+            first -= 1
+        while last < len(busy) - 1 and busy[last + 1:last + 4].any():
+            last += 1
+        return slice(first, last + 1)
+
+    rows = stretch(moving.mean(1))
+    return rows, stretch(moving[rows].mean(0))
+
+
+class ClipColors:
+    """Colors of the music video that is playing, or of the cover if no video is on screen.
+
+    Works in a background thread, and only while wake() keeps being called. Pictures are
+    looked at in memory and never saved."""
+
+    def __init__(self):
+        self.colors, self.source = None, ""  # source: "video", "cover" or ""
+        self.until = 0.0
+        self.thread = None
+
+    def wake(self):
+        self.until = time.monotonic() + 1
+        if self.thread is None or not self.thread.is_alive():
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def _run(self):
+        bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, "hue-vibe-clip")
+        self.colors, self.source = None, ""
+        window, cover, art, checked = None, None, "", 0.0
+        before, motion, box = None, None, None
+        while time.monotonic() < self.until:
+            started = time.monotonic()
+            if started - checked > 2:
+                checked, old = started, window
+                window, url = self._playing(bus)
+                if window != old:
+                    before, motion, box = None, None, None
+                if url != art:
+                    art, cover = url, self._cover(url)
+            found, source = None, ""
+            picture = self._capture(window) if window else None
+            if picture is not None:
+                if before is not None and before.shape == picture.shape:
+                    change = np.abs(picture.astype(int) - before).max(2)
+                    motion = change if motion is None else np.maximum(motion * 0.96, change)
+                    box = moving_box(motion) or box
+                else:
+                    motion, box = None, None
+                before = picture
+                if box:
+                    found, source = clip_palette(picture[box]) or self.colors, "video"
+            if not found:
+                found, source = cover, "cover" if cover else ""
+            self._follow(found, jump=source != self.source)
+            self.source = source
+            time.sleep(max(0.05, 0.2 - (time.monotonic() - started)))
+
+    def _follow(self, found, jump):
+        if not found or not self.colors or jump:
+            self.colors = found
+            return
+        old, new = self.colors, list(found)
+        pairs = [old[n % len(old)] for n in range(2)], [new[n % len(new)] for n in range(2)]
+        gap = lambda a, b: sum(abs(x - y) for x, y in zip(a, b))
+        (a, b), (c, d) = pairs
+        if gap(a, d) + gap(b, c) < gap(a, c) + gap(b, d):  # keep each bulb on its own color
+            c, d = d, c
+        self.colors = [tuple(x + (y - x) * 0.5 for x, y in zip(p, q)) for p, q in ((a, c), (b, d))]
+
+    def _playing(self, bus):
+        """(window showing the playing video, address of the cover) for the current track."""
+        tracks = []
+        for name in bus.interface().registeredServiceNames().value() or []:
+            if not name.startswith("org.mpris.MediaPlayer2.") or name.endswith(".playerctld"):
+                continue
+            ask = QDBusMessage.createMethodCall(name, "/org/mpris/MediaPlayer2",
+                                                "org.freedesktop.DBus.Properties", "GetAll")
+            ask.setArguments(["org.mpris.MediaPlayer2.Player"])
+            answer = bus.call(ask, QDBus.CallMode.Block, 500).arguments()
+            if answer and isinstance(answer[0], dict) and answer[0].get("PlaybackStatus") == "Playing":
+                about = answer[0].get("Metadata") or {}
+                tracks.append((str(about.get("xesam:title") or ""), str(about.get("mpris:artUrl") or "")))
+        windows = self._windows() if tracks else []
+        for title, art in tracks:
+            for window in windows:
+                if title and title.casefold() in window["title"].casefold():
+                    return window["stableId"], art
+        return None, tracks[0][1] if tracks else ""
+
+    def _windows(self):
+        """Windows that are on screen. Only Hyprland can be asked."""
+        try:
+            done = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, timeout=2)
+            return [w for w in json.loads(done.stdout) if w["visible"] and w["stableId"] and w["title"]]
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            return []
+
+    def _capture(self, window):
+        try:
+            done = subprocess.run(["grim", "-t", "ppm", "-T", window, "-"], capture_output=True, timeout=2)
+            _, size, _, pixels = done.stdout.split(b"\n", 3)
+            width, height = map(int, size.split())
+            return np.frombuffer(pixels, np.uint8).reshape(height, width, 3)[::20, ::20].copy()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    def _cover(self, url):
+        try:
+            if url.startswith("file://"):
+                with open(urllib.parse.unquote(url[7:]), "rb") as f:
+                    data = f.read(8_000_000)
+            elif url.startswith("data:image/"):
+                data = base64.b64decode(url.split(",", 1)[1])
+            elif url.startswith("https://"):
+                with urllib.request.urlopen(url, timeout=5) as answer:
+                    data = answer.read(8_000_000)
+            else:
+                return None
+        except (OSError, ValueError, IndexError):
+            return None
+        image = QImage.fromData(data)
+        if image.isNull():
+            return None
+        image = image.scaled(64, 64).convertToFormat(QImage.Format.Format_RGB888)
+        return clip_palette(np.frombuffer(image.constBits().asstring(64 * image.bytesPerLine()), np.uint8)
+                            .reshape(64, -1)[:, :192].reshape(64, 64, 3))
+
+
 class MusicMatch:
     """Effect driven by what the PC is playing. Sound is analysed, never saved.
 
@@ -747,6 +924,9 @@ class MusicMatch:
         self.on_error = on_error
         self.mode = "normal"  # or "mood", "beats"
         self.off_in_silence = False
+        self.gain = 1.0  # from the sensitivity slider
+        self.copy_clip = False  # beats take their colors from the music video
+        self.clip = ClipColors()
         self.last_sound = 0.0
         self.proc = QProcess()
         self.proc.readyReadStandardOutput.connect(self._read)
@@ -799,6 +979,16 @@ class MusicMatch:
             if fits[minor, tonic] > fits[int(self.minor), self.tonic] + 0.05:
                 self.tonic, self.minor = int(tonic), bool(minor)
 
+    def set_sensitivity(self, percent):
+        """50% is neutral; 100% reacts to changes half as big, 0% would need twice as big."""
+        self.gain = 2 ** ((percent - 50) / 50)
+
+    def beat_colors(self):
+        found = self.clip.colors if self.copy_clip else None
+        if found:
+            return [QColor(*(round(c) for c in color)) for color in found]
+        return [QColor.fromHsv(self.tonic * 30, 255, 255)]
+
     def key_name(self):
         return f"{NOTES[self.tonic]} {'minor' if self.minor else 'major'}"
 
@@ -830,13 +1020,13 @@ class MusicMatch:
             self.side = np.concatenate((self.side[HOP:], (left - right) / 2))
             power_spectrum = np.abs(np.fft.rfft(self.mid[-SHORT:] * np.hanning(SHORT))) ** 2
             self.wait = max(0, self.wait - 1)
-            audible = np.abs(left + right).max() > 0.004
+            audible = np.abs(left + right).max() > 0.004 / self.gain
             # Bass drum first, then snare and cymbals with a softer pulse.
             for bins, past, power, jump in zip(self.drums, self.history, (1.0, 0.7), (2.5, 1.8)):
                 energy = float(power_spectrum[bins].sum())
                 if (audible and not self.wait and len(past) > 8 and energy > 4
-                        and energy > jump * np.mean(past)
-                        and energy > np.mean(past) + 2 * np.std(past)):
+                        and energy > (1 + (jump - 1) / self.gain) * np.mean(past)
+                        and energy > np.mean(past) + 2 / self.gain * np.std(past)):
                     self.pulse, self.wait = power, BEAT_GAP
                     self.beats += 1
                 past.append(energy)
@@ -872,7 +1062,7 @@ class MusicMatch:
         self.voice += (target - self.voice) * (0.6 if target > self.voice else 0.25)
 
         strength = 0.3 * loud / self.loud_peak + 0.3 * self.voice + 0.6 * pulse
-        return self.hue, self.voice, min(1.0, strength)
+        return self.hue, self.voice, min(1.0, strength) ** (1 / self.gain)
 
     def __call__(self, step, i, dim):
         self.idle.start(1000)
@@ -895,9 +1085,12 @@ class MusicMatch:
             r, g, b = self.mood_color() * (0.55 + 0.45 * strength if strength else 0.12)
             return rgb(round(r), round(g), round(b), dim)
         if self.mode == "beats":
-            # One color, taken from the song's key; dark between beats, bulbs taking turns.
+            # Colors of the clip, or of the song's key; dark between beats, bulbs taking turns.
+            if self.copy_clip and i == 0:
+                self.clip.wake()
             flash = self.flash if (i + self.beats) % 2 == 0 else self.flash * 0.35
-            color = QColor.fromHsv(self.tonic * 30, 255, 255)
+            color = self.beat_colors()
+            color = color[i % len(color)]
             level = 0.08 + 0.92 * flash
             return rgb(round(color.red() * level), round(color.green() * level),
                        round(color.blue() * level), dim)
@@ -1256,6 +1449,64 @@ class Orb(QWidget):
         paint.drawEllipse(middle, 23, 23)
 
 
+class PcView(QWidget):
+    """The PC's lights in the colors last sent to them, fades included."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("clear")
+        self.setFixedSize(104, 76)
+        self.lights = []
+
+    def set(self, lights):
+        if lights != self.lights:
+            self.lights = lights
+            self.update()
+
+    def colors(self, start):
+        return [color for name, color in self.lights if name.startswith(start)]
+
+    def paintEvent(self, _):
+        paint = QPainter(self)
+        paint.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        def glow(color, shape):
+            """Fill a part with its color, plus a soft halo when it is lit."""
+            look, shine = QColor("#2a2a36"), 0.0
+            if color and max(color):
+                peak = max(color)
+                shine = (peak / 255) ** 0.5  # eyes see dim light as brighter than its number
+                look = QColor(*(round(c * 255 / peak) for c in color))
+            paint.setBrush(Qt.BrushStyle.NoBrush)
+            for width, alpha in ((9, 0.12), (5, 0.22)):
+                halo = QColor(look)
+                halo.setAlphaF(alpha * shine)
+                paint.setPen(QPen(halo, width))
+                paint.drawPath(shape)
+            paint.setPen(QPen(QColor("#50506a"), 1) if shine < 0.3 else Qt.PenStyle.NoPen)
+            paint.setBrush(mix(QColor("#2a2a36"), look, shine))
+            paint.drawPath(shape)
+
+        def part(x, y, width, height, round_by):
+            shape = QPainterPath()
+            shape.addRoundedRect(QRectF(x, y, width, height), round_by, round_by)
+            return shape
+
+        paint.setPen(QPen(QColor("#56566e"), 1.5))
+        paint.setBrush(QColor("#14141b"))
+        paint.drawRoundedRect(QRectF(2, 2, 100, 72), 8, 8)
+        board = self.colors("Motherboard")
+        glow(board[0] if board else None, part(11, 12, 7, 52, 3))
+        for n, color in enumerate(self.colors("RAM")[:4]):
+            glow(color, part(28 + n * 11, 14, 5, 34, 2))
+        fans = self.colors("Case")[:3]
+        for n, color in enumerate(fans):
+            fan = part(79, 38 - 11 * len(fans) + 22 * n + 3, 16, 16, 8)
+            hole = QPainterPath()
+            hole.addEllipse(QRectF(84, 38 - 11 * len(fans) + 22 * n + 8, 6, 6))
+            glow(color, fan.subtracted(hole))
+
+
 class Hero(QFrame):
     """The top card, faintly lit by whatever the bulbs are showing."""
 
@@ -1349,13 +1600,15 @@ class MusicView(QWidget):
     def beats(self, paint):
         middle = QPointF(self.width() / 2, 66)
         flash = self.music.flash if self.running else 0.0
-        color = QColor.fromHsv(self.music.tonic * 30, 255, 255) if self.running else QColor("#45455a")
+        colors = self.music.beat_colors() if self.running else [QColor("#45455a")]
         paint.setPen(Qt.PenStyle.NoPen)
         for radius, alpha in ((44 + 40 * flash, 0.12 + 0.2 * flash), (46, 0.25 + 0.5 * flash)):
-            ring = QColor(color)
-            ring.setAlphaF(alpha)
-            paint.setBrush(ring)
-            paint.drawEllipse(middle, radius, radius)
+            for half in range(2):  # the left half is the first bulb's color
+                ring = QColor(colors[half % len(colors)])
+                ring.setAlphaF(alpha)
+                paint.setBrush(ring)
+                paint.drawPie(QRectF(middle.x() - radius, middle.y() - radius, radius * 2, radius * 2),
+                              (90 + 180 * half) * 16, 180 * 16)
         paint.setBrush(QColor("#14141b"))
         paint.drawEllipse(middle, 36, 36)
         note, scale = self.music.key_name().split() if self.running else ("–", "key")
@@ -1484,22 +1737,25 @@ class Window(QWidget):
         self.pages.append(page)
         return column
 
-    def slider(self, layout, text, value, low=1):
-        """A labelled percentage slider inside one box, so it can be shown or hidden."""
+    def slider(self, layout, text, value, low=1, step=1):
+        """A labelled percentage slider inside one box, so it can be shown or hidden.
+
+        With a step, the slider counts in steps: position 3 of step 10 is 30%."""
         box = QWidget()
         box.setObjectName("clear")
         column = QVBoxLayout(box)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(4)
-        head, number = QHBoxLayout(), QLabel(f"{value}%")
+        head, number = QHBoxLayout(), QLabel(f"{value * step}%")
         head.addWidget(QLabel(text))
         head.addStretch()
         head.addWidget(number)
         bar = QSlider(Qt.Orientation.Horizontal)
         bar.setAccessibleName(text)
-        bar.setRange(low, 100)
+        bar.setRange(low, 100 // step)
+        bar.setPageStep(10 // step)
         bar.setValue(value)
-        bar.valueChanged.connect(lambda v: number.setText(f"{v}%"))
+        bar.valueChanged.connect(lambda v: number.setText(f"{v * step}%"))
         column.addLayout(head)
         column.addWidget(bar)
         layout.addWidget(box)
@@ -1541,8 +1797,22 @@ class Window(QWidget):
         head.addWidget(self.power)
         column.addLayout(head)
         self.picks = QHBoxLayout()
-        self.picks.setSpacing(24)
+        self.picks.setSpacing(10)
         self.picks.addStretch()
+        self.pc_box = QWidget()
+        self.pc_box.setObjectName("clear")
+        self.pc_box.setToolTip("Your PC's lights right now")
+        inside = QVBoxLayout(self.pc_box)
+        inside.setContentsMargins(0, 0, 0, 0)
+        inside.setSpacing(4)
+        self.pc_view = PcView()
+        inside.addWidget(self.pc_view)
+        caption = QLabel("PC")
+        caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        caption.setFixedHeight(27)  # lines up with the bulb names
+        inside.addWidget(caption)
+        self.pc.painted.connect(self.pc_view.set)
+        self.picks.addWidget(self.pc_box)
         self.picks.addStretch()
         column.addLayout(self.picks)
         self.checks, self.orbs = {}, {}
@@ -1582,6 +1852,8 @@ class Window(QWidget):
             self.pc.start_server()
             self.pc.enable(True)  # nothing changes until a color or mode is chosen
         self.sync.toggled.connect(self.pc_dim.box.setVisible)
+        self.pc_box.setVisible(self.sync.isChecked())
+        self.sync.toggled.connect(self.pc_box.setVisible)
         self.sync.toggled.connect(self.set_sync)
         layout.addWidget(card)
 
@@ -1687,6 +1959,23 @@ class Window(QWidget):
             row.addWidget(card, 1)
             self.styles.append((card, mode))
         column.addLayout(row)
+        percent = self.settings.value("sensitivity", 50, type=int)
+        self.sensitivity = self.slider(column, "Sensitivity", percent // 10, step=10)
+        self.sensitivity.setToolTip("Higher reacts to quieter sounds and softer beats")
+        self.music.set_sensitivity(percent)
+        self.sensitivity.valueChanged.connect(
+            lambda v: (self.music.set_sensitivity(v * 10), self.settings.setValue("sensitivity", v * 10)))
+        self.clip_box = QWidget()  # only for the Beats style
+        self.clip_box.setObjectName("clear")
+        inside = QVBoxLayout(self.clip_box)
+        inside.setContentsMargins(0, 0, 0, 0)
+        self.clip_switch = self.switch_row(inside, "Copy the video's colors",
+                                           "Beats flash in the colors of the music video, or of the cover",
+                                           self.settings.value("copy_clip", False, type=bool))
+        self.music.copy_clip = self.clip_switch.isChecked()
+        self.clip_switch.toggled.connect(lambda on: (setattr(self.music, "copy_clip", on),
+                                                     self.settings.setValue("copy_clip", on), self.show_state()))
+        column.addWidget(self.clip_box)
         dark = self.switch_row(column, "Lights off in silence", "They come back when the sound does",
                                self.settings.value("off_in_silence", False, type=bool))
         self.music.off_in_silence = dark.isChecked()
@@ -1887,7 +2176,7 @@ class Window(QWidget):
         check.setChecked(self.settings.value(f"bulb/{ip}", True, type=bool))
         check.toggled.connect(lambda on: (self.settings.setValue(f"bulb/{ip}", on), self.show_state()))
         column.addWidget(check, alignment=Qt.AlignmentFlag.AlignHCenter)
-        self.picks.insertLayout(self.picks.count() - 1, column)
+        self.picks.insertLayout(self.picks.count() - 2, column)  # before the PC
         self.checks[ip], self.orbs[ip] = check, orb
         self.settings.setValue("known_bulbs", json.dumps(list(self.checks)))
         self.again.hide()
@@ -1971,6 +2260,7 @@ class Window(QWidget):
             card.setChecked(mode == "effect" and func is self.effect)
         for card, style in self.styles:
             card.setChecked(style == self.music.mode)
+        self.clip_box.setVisible(self.music.mode == "beats")
         first = looks[chosen[0]] if chosen else (QColor("#2a2a36"), 0.0)
         for card in self.monitors:
             card.setChecked(card.output == self.output)
@@ -2002,6 +2292,9 @@ class Window(QWidget):
         if mode == "music":
             if not getattr(self.music, "frame", (0, 0, 0))[2]:
                 return "Waiting for sound"
+            if self.music.mode == "beats" and self.music.copy_clip:
+                return {"video": "Colors from the video", "cover": "Colors from the cover"}.get(
+                    self.music.clip.source, f"No video or cover found. Key: {self.music.key_name()}")
             return {"mood": f"Mood: {self.music.mood_name()}", "beats": f"Key: {self.music.key_name()}"
                     }.get(self.music.mode, f"Main note: {NOTES[self.music.note]}")
         if mode == "effect":

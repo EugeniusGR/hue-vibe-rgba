@@ -20,8 +20,10 @@ over your local network, with no cloud account and no hub.
   and Traffic light.
 - **Screen sync:** like Ambilight for your monitor, the bulbs take on the main color of the monitor you choose.
 - **Music sync:** the bulbs follow the notes, the mood of the song, or the beat in the color of its key.
+  Beats can also copy the colors of the music video that is playing, or of the cover.
+  A sensitivity slider sets how strongly the lights react.
 - **Sync with PC:** RAM, motherboard and case lights match the bulbs, through OpenRGB. Each light
-  can also keep its own color.
+  can also keep its own color, and a small live picture shows what your PC is displaying.
 - **Keyboard:** color and built-in effects for USB keyboards that use Keychron's `05ac:024f` ID.
   Tested on a Keychron K8 only.
 - It lives in the system tray and remembers your settings.
@@ -55,6 +57,7 @@ Some features need one more program:
 |---|---|
 | Follow screen | `grim`, on a Wayland compositor that supports it, such as Hyprland or Sway |
 | Follow music | `parec`, with PulseAudio or PipeWire |
+| Colors from a music video | Hyprland, `hyprctl` and `grim` 1.5 or newer. Elsewhere it uses the cover |
 | Sync with PC | `openrgb`, with permission to reach your hardware |
 
 It was made and tested on CachyOS with Hyprland. Other systems are untested.
@@ -70,7 +73,8 @@ as Hyprland and Sway. X11, GNOME and KDE Plasma are not supported for screen syn
 **Can the lights react to music from any player?** Yes. The app listens to your PC's sound output, so
 it works with Spotify, a browser, games or anything else that plays through it.
 
-**Does it need the internet or a WiZ account?** The app itself needs neither. You set the bulbs up once
+**Does it need the internet or a WiZ account?** No, apart from the optional cover download described
+under [Privacy](#privacy). You set the bulbs up once
 with the official WiZ app.
 
 **Does it work with Philips Hue, Govee or LIFX?** No, only WiZ.
@@ -88,8 +92,11 @@ with the official WiZ app.
 
 ## Privacy
 
-The app talks only to devices on your local network and to OpenRGB on your own PC. Screen captures
-and sound are analysed in memory and never saved or sent.
+The app talks to devices on your local network and to programs on your own PC. Screen captures and
+sound are analysed in memory and never saved or sent.
+
+There is one exception. If you turn on **Copy the video's colors** and your player gives a web address
+for the cover, as Spotify does, the app downloads that picture from there.
 
 ## Upgrading from WiZ Disco
 
@@ -98,7 +105,7 @@ it removes the old version and keeps your settings.
 
 ## Development
 
-Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.1.0` makes the
+Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.2.0` makes the
 release archive.
 
 The keyboard message format comes from [OpenRGB](https://openrgb.org)'s Keychron driver.
