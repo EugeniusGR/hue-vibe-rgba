@@ -1,20 +1,25 @@
-# Hue Vibe RGBA
+# Hue Vibe RGBA: WiZ smart light control for Linux
 
-A Linux desktop app that controls WiZ color bulbs over your local network. It can match them to
-your screen, your music and the RGB lights inside your PC.
+Control **WiZ smart bulbs from your Linux desktop**: sync them with your screen (an Ambilight-style
+effect), make them react to music, and match them to your PC's RGB lighting through OpenRGB. It works
+over your local network, with no cloud account and no hub.
 
-![The Colors, Effects and Music pages](https://raw.githubusercontent.com/EugeniusGR/hue-vibe-rgba/main/docs/screenshot.png)
+[**Download the latest release**](https://github.com/EugeniusGR/hue-vibe-rgba/releases/latest) ·
+[Install](#install) · [Questions](#questions)
 
-> **WiZ bulbs only.** Despite the names of the app and this repository, it does not work with Philips Hue
-> bulbs or the Hue Bridge. It is not affiliated with Philips, Signify, WiZ, OpenRGB or Keychron.
+![Hue Vibe RGBA, a Linux app for WiZ bulbs: color picker, light effects and music sync](https://raw.githubusercontent.com/EugeniusGR/hue-vibe-rgba/main/docs/screenshot.png)
+
+> **For WiZ bulbs, including Philips-branded bulbs that use the WiZ app.** It does not work with
+> Philips Hue bulbs or the Hue Bridge, despite the app's name. It is not affiliated with Philips,
+> Signify, WiZ, OpenRGB or Keychron.
 
 ## What it does
 
 - **Colors:** presets, any hue, warm to cold white, and brightness.
 - **Effects:** Disco, Rainbow, Purple gradient, Ukraine, Candle, Heartbeat, Police, Haunted house
   and Traffic light.
-- **Screen:** the bulbs take on the main color of the monitor you choose.
-- **Music:** the bulbs follow the notes, the mood of the song, or the beat in the color of its key.
+- **Screen sync:** like Ambilight for your monitor, the bulbs take on the main color of the monitor you choose.
+- **Music sync:** the bulbs follow the notes, the mood of the song, or the beat in the color of its key.
 - **Sync with PC:** RAM, motherboard and case lights match the bulbs, through OpenRGB. Each light
   can also keep its own color.
 - **Keyboard:** color and built-in effects for USB keyboards that use Keychron's `05ac:024f` ID.
@@ -53,6 +58,22 @@ Some features need one more program:
 | Sync with PC | `openrgb`, with permission to reach your hardware |
 
 It was made and tested on CachyOS with Hyprland. Other systems are untested.
+
+## Questions
+
+**How do I control WiZ lights from a Linux PC?** Install this app and open it. It finds the bulbs on
+your network, and you can then set their color, brightness and effects.
+
+**Can WiZ bulbs sync with my screen on Linux?** Yes, on Wayland compositors that work with `grim`, such
+as Hyprland and Sway. X11, GNOME and KDE Plasma are not supported for screen sync.
+
+**Can the lights react to music from any player?** Yes. The app listens to your PC's sound output, so
+it works with Spotify, a browser, games or anything else that plays through it.
+
+**Does it need the internet or a WiZ account?** The app itself needs neither. You set the bulbs up once
+with the official WiZ app.
+
+**Does it work with Philips Hue, Govee or LIFX?** No, only WiZ.
 
 ## If something doesn't work
 
