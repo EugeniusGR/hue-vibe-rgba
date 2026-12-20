@@ -102,3 +102,8 @@ Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./
 release archive.
 
 The keyboard message format comes from [OpenRGB](https://openrgb.org)'s Keychron driver.
+
+## License
+
+[GPL-3.0](LICENSE). You may use, change and share this app; if you share a changed version, its source
+has to be available under the same license.

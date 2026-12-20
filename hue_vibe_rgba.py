@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 EugeniusGR
 """Hue Vibe RGBA: a small desktop remote for the WiZ bulbs on the local network."""
 import fcntl
 import glob
