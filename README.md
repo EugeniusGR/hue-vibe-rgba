@@ -3,7 +3,7 @@
 A Linux desktop app that controls WiZ color bulbs over your local network. It can match them to
 your screen, your music and the RGB lights inside your PC.
 
-![The Colors, Effects and Music pages](https://raw.githubusercontent.com/EugeniusGR/philips-hue-sync-linux/main/docs/screenshot.png)
+![The Colors, Effects and Music pages](https://raw.githubusercontent.com/EugeniusGR/hue-vibe-rgba/main/docs/screenshot.png)
 
 > **WiZ bulbs only.** Despite the names of the app and this repository, it does not work with Philips Hue
 > bulbs or the Hue Bridge. It is not affiliated with Philips, Signify, WiZ, OpenRGB or Keychron.
@@ -34,7 +34,7 @@ You need Python 3 with PyQt6 and NumPy:
 | Fedora | `sudo dnf install python3-pyqt6 python3-numpy` |
 
 Download the `.tar.gz` from the
-[latest release](https://github.com/EugeniusGR/philips-hue-sync-linux/releases/latest), then:
+[latest release](https://github.com/EugeniusGR/hue-vibe-rgba/releases/latest), then:
 
 ```sh
 tar xf hue-vibe-rgba-*.tar.gz
