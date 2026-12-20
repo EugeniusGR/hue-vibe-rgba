@@ -20,10 +20,12 @@ over your local network, with no cloud account and no hub.
   and Traffic light.
 - **Screen sync:** like Ambilight for your monitor, the bulbs take on the main color of the monitor you choose.
 - **Music sync:** the bulbs follow the notes, the mood of the song, or the beat in the color of its key.
-  Beats can also copy the colors of the music video that is playing, or of the cover.
+  Beats can also copy the colors of the music video that is playing and
+  dim in its dark scenes, or use the cover.
   A sensitivity slider sets how strongly the lights react.
 - **Sync with PC:** RAM, motherboard and case lights match the bulbs, through OpenRGB. Each light
   can also keep its own color, and a small live picture shows what your PC is displaying.
+  Case headers can be split into zones, and beats travel through them.
 - **Keyboard:** color and built-in effects for USB keyboards that use Keychron's `05ac:024f` ID.
   Tested on a Keychron K8 only.
 - It lives in the system tray and remembers your settings.
@@ -79,6 +81,17 @@ with the official WiZ app.
 
 **Does it work with Philips Hue, Govee or LIFX?** No, only WiZ.
 
+## Setting up case lights
+
+Fans and strips on one motherboard header can act as separate zones:
+
+1. Turn on **Sync with PC** and open the **PC** tab.
+2. Click **Find** next to a case header. Its zones light up one at a time.
+3. Change the number until each fan or strip lights up on its own. Choose 0 if nothing is connected,
+   so beats skip that header.
+
+Parts plugged into a splitter all get the same signal, so they can't be separated.
+
 ## If something doesn't work
 
 - **"Bulb refused":** in the WiZ app, turn off **Only verified controls**. This lets any device on
@@ -87,6 +100,8 @@ with the official WiZ app.
   addresses next to the PC's own.
 - **Keyboard not listed:** it has to be connected by USB, and your user needs write access to its
   `hidraw` device. OpenRGB's udev rules provide that.
+- **A light is missing from the PC tab:** the app only controls lights that have a **Direct** mode in
+  OpenRGB. Other modes may be saved in the device on every change, which could wear out its memory.
 - **Case lights stay dark:** set the number of LEDs for each header in OpenRGB and save a profile.
   The app reads the counts from there.
 
@@ -105,7 +120,7 @@ it removes the old version and keeps your settings.
 
 ## Development
 
-Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.2.0` makes the
+Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.3.0` makes the
 release archive.
 
 The keyboard message format comes from [OpenRGB](https://openrgb.org)'s Keychron driver.

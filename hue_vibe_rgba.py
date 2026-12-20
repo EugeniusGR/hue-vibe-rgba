@@ -131,7 +131,10 @@ def at_level(params, level):
     if "dimming" in params:
         params["dimming"] = max(10, min(params["dimming"], level))
     if level < 10:
+        peak = max((params.get(k, 0) for k in "rgb"), default=0)
         params.update({k: round(params[k] * level / 10) for k in "rgb" if k in params})
+        if peak and not any(params.get(k, 0) for k in "rgb"):  # never round a color away entirely
+            params.update({k: int(params[k] == peak) for k in "rgb"})
     return params
 
 
@@ -200,10 +203,12 @@ def parse_controller(data):
         r.skip(12 * 4)
         r.skip(4 * r.take("H"))
         modes.append((label, data[start:r.at]))
-    zones = []
+    zones, headers = [], set()
     for _ in range(r.take("H")):
         label = r.text()
-        r.skip(4 * 3)  # type, smallest, largest
+        r.skip(4)  # type
+        if r.take("I") != r.take("I"):  # smallest and largest size: a connector for fans or strips
+            headers.add(label)
         size = r.take("I")
         r.skip(r.take("H"))  # LED matrix
         zones.append((label, size))
@@ -212,7 +217,7 @@ def parse_controller(data):
         r.skip(4)
     colors = data[r.at + 2:r.at + 2 + 4 * r.take("H")]
     return {"kind": kind, "name": name, "active": active, "modes": modes,
-            "zones": zones, "colors": colors}
+            "zones": zones, "headers": headers, "colors": colors}
 
 
 def saved_zone_sizes():
@@ -269,10 +274,14 @@ def ease(current, target, dt):
 def light_name(device, zone, number):
     if device["kind"] == 1:
         return f"RAM stick {number}"
+    if zone == "Microphone":
+        return zone
     if zone == "Aura Mainboard":
         return "Motherboard lights"
     if zone.startswith("Addressable RGB Header"):
         return f"Case header {zone.rsplit(' ', 1)[1]}"
+    if device["kind"] == 0:  # other brands' motherboards
+        return f"{'Case header' if zone in device.get('headers', ()) else 'Motherboard'} {zone}"
     return f"{device['name']}: {zone}"
 
 
@@ -281,11 +290,30 @@ def light_units(devices):
     units, seen = [], {}
     for device in devices:
         number = seen[device["name"]] = seen.get(device["name"], 0) + 1
+        labels = []
         for zone, size in device["zones"]:
+            labels.append(zone)
+            again = f" ({labels.count(zone)})" if labels.count(zone) > 1 else ""  # same name twice
             if size:
-                units.append((f"{device['name']} {number}: {zone}",
-                              light_name(device, zone, number), device["id"], size))
+                units.append((f"{device['name']} {number}: {zone}{again}",
+                              light_name(device, zone, number) + again, device["id"], size))
     return units
+
+
+TRAVEL = 0.7  # seconds a beat takes from the first zone to the last
+SWELL, FADE = 0.16, 0.55  # seconds a zone takes to brighten and to die down; short values look flashy
+CALM = 0.4  # seconds between waves; beats in between only show on the bulbs
+
+
+def wave(pulses, place, now):
+    """How bright a zone is, 0-1, with beats running past it. Place 0 is the first zone, 1 the last."""
+    best = 0.0
+    for start, power in pulses:
+        age = now - start - place * TRAVEL
+        if age > 0:
+            rise = min(1.0, age / SWELL)
+            best = max(best, power * rise * rise * (3 - 2 * rise) * math.exp(-max(0.0, age - SWELL) / FADE))
+    return best
 
 
 class PcRgb(QObject):
@@ -294,8 +322,9 @@ class PcRgb(QObject):
     Talking to the hardware is slow, so a background thread sends only the latest colors."""
 
     message = pyqtSignal(str)
-    found = pyqtSignal(list)  # [(key, name)] once the PC's lights are known
-    painted = pyqtSignal(list)  # [(name, (r, g, b))] as sent; None for a light's own look
+    found = pyqtSignal(list)  # [(key, name, LED count)] once the PC's lights are known
+    painted = pyqtSignal(list)  # [(name, (r, g, b))] per zone as sent; None for its own look
+    finding = pyqtSignal(int)  # the zone being shown by the Find tool
     PERIPHERALS = {5, 6, 7, 8, 9, 10}  # keyboard, mouse, mat, headset, stand, gamepad
     OWN_PORT = 6743
 
@@ -303,6 +332,10 @@ class PcRgb(QObject):
         super().__init__()
         self.enabled = False
         self.own = {}  # key -> (r, g, b) for lights that ignore the global settings
+        self.places = {}  # "key#zone" -> when a beat gets there, 0-1; by default zones go in order
+        self.parts = {}  # key -> number of zones a case header is split into
+        self.find, self.find_start = None, 0.0  # key of the header whose zones are being shown
+        self.pulses, self.beat, self.floor = [], None, None  # beats on their way through the zones
         self.listing = False  # someone wants to know which lights there are
         self.frame = None  # [(r, g, b), (r, g, b)], or None for the PC's own look
         self.changed = threading.Condition()
@@ -339,12 +372,25 @@ class PcRgb(QObject):
         if color is not None:
             self._start()
 
+    def set_parts(self, key, count):
+        with self.changed:
+            self.parts[key] = count
+            self.changed.notify()
+
+    def set_find(self, key):
+        """Light the zones of one header in turn, or stop with None."""
+        with self.changed:
+            self.find, self.find_start = key, time.monotonic()
+            self.changed.notify()
+        if key is not None:
+            self._start()
+
     def _start(self):
         if self.thread is None:
             self.thread = threading.Thread(target=self._run, daemon=True)
             self.thread.start()
 
-    def show(self, commands, full, soft=False):
+    def show(self, commands, full, soft=False, beat=None):
         """Take setPilot parameters (one per bulb, at most two are used).
 
         `full` is the bulb slider they were made with, so the PC can ignore it."""
@@ -362,6 +408,15 @@ class PcRgb(QObject):
             if "dimming" in p:
                 self.level[n] = p["dimming"] / full
         self.live, self.soft = True, soft
+        if beat is None:
+            self.pulses, self.beat, self.floor = [], None, None
+        else:  # (beats so far, strength of the last one, brightness between beats)
+            count, power, self.floor = beat
+            now = time.monotonic()
+            if (self.beat is not None and count != self.beat
+                    and (not self.pulses or now - self.pulses[-1][0] >= CALM)):
+                self.pulses = [*self.pulses[-7:], (now, power)]
+            self.beat = count
         self._paint_again()
 
     def set_brightness(self, percent):
@@ -381,7 +436,7 @@ class PcRgb(QObject):
         """Give the lights back before the app exits."""
         self.enabled, self.closing = False, True
         with self.changed:
-            self.own = {}
+            self.own, self.find = {}, None
         self._put(None)
         if self.thread:
             self.thread.join(4)
@@ -471,6 +526,8 @@ class PcRgb(QObject):
             info = self._controller(n)
             if info["kind"] in self.PERIPHERALS:
                 continue
+            if not any(label == "Direct" for label, _ in info["modes"]):
+                continue  # other modes may be stored in the device on every change and wear it out
             resized = False
             for z, (label, size) in enumerate(info["zones"]):
                 if not size and sizes.get((info["name"], label)):
@@ -487,28 +544,49 @@ class PcRgb(QObject):
         body = struct.pack("<H", len(colors) // 4) + colors
         self._send(device["id"], 1050, struct.pack("<I", len(body) + 4) + body)
 
-    def _paint(self, devices, frame, own, taken):
-        """Lights that follow take the two bulb colors in turn; the others keep their own.
+    def _paint(self, devices, frame, own, taken, find=None, beat=None):
+        """Zones that follow take the two bulb colors in turn; the others keep their own.
 
         A device none of whose lights we want is given back its own look."""
-        units = light_units(devices)
+        units, zones = light_units(devices), []
+        for key, name, ident, size in units:
+            count = max(1, min(size, self.parts.get(key, 1)))
+            edges = [round(size * n / count) for n in range(count + 1)]
+            zones += [(key, name, ident, n, b - a) for n, (a, b) in enumerate(zip(edges, edges[1:]))]
+        empty = {key for key, count in self.parts.items() if count == 0}  # nothing connected there
+        used = [n for n, zone in enumerate(zones) if zone[0] not in empty]
+        following = [n for n in used if zones[n][0] not in own]
+        step = 1 / max(1, len(following) - 1)
+        colors, data = [], {}
+        for n, (key, _, ident, part, size) in enumerate(zones):
+            color = own.get(key) or (frame[used.index(n) % 2] if frame and n in used else None)
+            if beat and frame and n in following:
+                # The beat also sweeps along the LEDs inside a zone, so it glides instead of jumping.
+                pulses, floor, now = beat
+                place = self.places.get(f"{key}#{part}", following.index(n) * step)
+                levels = [floor + (1 - floor) * wave(pulses, place + 0.8 * step * k / size, now)
+                          for k in range(size)]
+                strip = b"".join(bytes((*(round(c * level) for c in color), 0)) for level in levels)
+                color = tuple(round(c * levels[size // 2]) for c in color)  # for the preview
+            else:
+                strip = None
+            if find and key == find[0]:
+                color, strip = (150, 150, 150) if part == find[1] else (0, 0, 0), None
+            colors.append(color)
+            data[ident] = data.get(ident, b"") + (strip or bytes((*(color or (0, 0, 0)), 0)) * size)
         for device in devices:
-            mine = [(n, key, size) for n, (key, _, ident, size) in enumerate(units) if ident == device["id"]]
-            if frame is None and not any(key in own for _, key, _ in mine):
-                if device["id"] in taken:
+            ident = device["id"]
+            mine = [(zone, color) for zone, color in zip(zones, colors) if zone[2] == ident]
+            if all(color is None for _, color in mine):
+                if ident in taken:
                     self._give_back([device])
-                    taken.discard(device["id"])
+                    taken.discard(ident)
                 continue
-            if device["id"] not in taken:
-                self._send(device["id"], 1100)  # switch to direct control
-                taken.add(device["id"])
-            colors = b""
-            for n, key, size in mine:
-                color = own.get(key) or (frame[n % 2] if frame else (0, 0, 0))
-                colors += bytes((*color, 0)) * size
-            self._colors(device, colors)
-        self.painted.emit([(name, own.get(key) or (frame[n % 2] if frame else None))
-                           for n, (key, name, _, _) in enumerate(units)])
+            if ident not in taken:
+                self._send(ident, 1100)  # switch to direct control
+                taken.add(ident)
+            self._colors(device, data[ident])
+        self.painted.emit([(zones[n][1], colors[n]) for n in used])
 
     def _give_back(self, devices):
         for device in devices:
@@ -524,7 +602,8 @@ class PcRgb(QObject):
                 self._colors(device, device["colors"])
 
     def _wanted(self):
-        return self.frame, dict(self.own), self.listing
+        return (self.frame, dict(self.own), self.listing or self.find is not None,
+                (dict(self.parts), self.find), self.pulses)
 
     def _run(self):
         devices, taken, shown, failures = None, set(), None, 0
@@ -534,7 +613,7 @@ class PcRgb(QObject):
                 while not self.closing and self._wanted() == shown:
                     self.changed.wait()
                 wanted, soft = self._wanted(), self.soft
-            frame, own, listing = wanted
+            frame, own, listing, (_, find), pulses = wanted
             if self.closing and not taken:
                 return
             try:
@@ -545,8 +624,8 @@ class PcRgb(QObject):
                     self._connect()
                     devices = self._devices()
                     if not devices:
-                        self.message.emit("OpenRGB found no lights in this PC.")
-                    self.found.emit([(key, name) for key, name, _, _ in light_units(devices)])
+                        self.message.emit("OpenRGB found no lights in this PC that can be controlled live.")
+                    self.found.emit([(key, name, size) for key, name, _, size in light_units(devices)])
                     continue  # take the newest colors
                 colors = None
                 if frame is None:
@@ -556,13 +635,22 @@ class PcRgb(QObject):
                     current = ease(current, frame, min(now - last, 0.06)) if soft and current else frame
                     last = now
                     colors = [tuple(round(c) for c in color) for color in current]
-                self._paint(devices, colors, own, taken)
+                now = time.monotonic()
+                if find:
+                    count = next((max(1, min(size, self.parts.get(key, 1))) for key, _, _, size
+                                  in light_units(devices) if key == find), 1)
+                    part = int((now - self.find_start) / 1.2) % count
+                    self.finding.emit(part)
+                    find = (find, part)
+                running = self.floor is not None and any(now - start < TRAVEL + 3 for start, _ in pulses)
+                beat = None if self.floor is None else (pulses, self.floor, now)
+                self._paint(devices, colors, own, taken, find, beat)
                 if self.closing:
                     self._ask(0, 0)  # the server has read everything before this
                     time.sleep(0.5)  # and now let it reach the hardware
                     return
                 # Stay awake until a fade has reached the color asked for.
-                shown = wanted if colors == frame else "fading"
+                shown = wanted if colors == frame and not find and not running else "fading"
                 failures = 0
             except (OSError, struct.error) as error:
                 devices, taken, shown = None, set(), None
@@ -776,6 +864,11 @@ def clip_palette(pixels):
     return colors
 
 
+def scene_light(pixels):
+    """How light a video scene is: 0 for black, 1 from an ordinary, well-lit picture up."""
+    return float(np.clip((pixels.max(-1).mean() / 255 - 0.03) / 0.37, 0, 1))
+
+
 def moving_box(motion):
     """Where the video is: the block of rows and columns in which most is changing."""
     moving = motion > 10
@@ -803,6 +896,7 @@ class ClipColors:
 
     def __init__(self):
         self.colors, self.source = None, ""  # source: "video", "cover" or ""
+        self.light = 1.0  # how light the video is right now; 1 without a video
         self.until = 0.0
         self.thread = None
 
@@ -814,7 +908,7 @@ class ClipColors:
 
     def _run(self):
         bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, "hue-vibe-clip")
-        self.colors, self.source = None, ""
+        self.colors, self.source, self.light = None, "", 1.0
         window, cover, art, checked = None, None, "", 0.0
         before, motion, box = None, None, None
         while time.monotonic() < self.until:
@@ -826,7 +920,7 @@ class ClipColors:
                     before, motion, box = None, None, None
                 if url != art:
                     art, cover = url, self._cover(url)
-            found, source = None, ""
+            found, source, light = None, "", 1.0
             picture = self._capture(window) if window else None
             if picture is not None:
                 if before is not None and before.shape == picture.shape:
@@ -837,10 +931,14 @@ class ClipColors:
                     motion, box = None, None
                 before = picture
                 if box:
-                    found, source = clip_palette(picture[box]) or self.colors, "video"
+                    # A black scene has no color of its own: keep the last one, darkened.
+                    found, source = clip_palette(picture[box]) or self.colors or [(255, 255, 255)], "video"
+                    light = scene_light(picture[box])
             if not found:
                 found, source = cover, "cover" if cover else ""
-            self._follow(found, jump=source != self.source)
+            jump = source != self.source
+            self._follow(found, jump)
+            self.light = light if jump else self.light + (light - self.light) * 0.6
             self.source = source
             time.sleep(max(0.05, 0.2 - (time.monotonic() - started)))
 
@@ -952,6 +1050,7 @@ class MusicMatch:
         self.loud_peak, self.voice_peak, self.voice = 0.01, 1.0, 0.0
         self.pulse, self.wait, self.beats = 0.0, 0, 0
         self.flash = 0.0
+        self.steady, self.last_hit = 0.0, 1.0  # loudness without the beat; strength of the last beat
         self.key, self.treble, self.rate = np.zeros(12), 0.0, 0.0
         self.heard, self.counted = 0, 0
         self.energy, self.cheer = 0.5, 0.5
@@ -982,6 +1081,27 @@ class MusicMatch:
     def set_sensitivity(self, percent):
         """50% is neutral; 100% reacts to changes half as big, 0% would need twice as big."""
         self.gain = 2 ** ((percent - 50) / 50)
+
+    def for_pc(self, dim):
+        """(two colors, beat) for the PC, where beats travel instead of flashing everywhere."""
+        if self.mode == "beats":
+            found, floor = self.beat_colors(), 0.3
+            colors = [tuple(v * self.scene() for v in found[i % len(found)].getRgb()[:3]) for i in range(2)]
+        elif self.mode == "mood":
+            floor = 0.6
+            colors = [tuple(self.mood_color() * (0.55 + 0.45 * self.steady if self.steady else 0.12))] * 2
+        else:
+            hue, voice, _ = self.frame
+            floor, level = 0.5, 0.12 + 0.88 * self.steady
+            side = self.beats // 4
+            colors = [tuple(v * level for v in QColor.fromHsv(round(hue + (i + side) % 2 * 120) % 360,
+                                                              round(255 - 140 * voice), 255).getRgb()[:3])
+                      for i in range(2)]
+        return [rgb(*(round(v) for v in c), dim) for c in colors], (self.beats, self.last_hit, floor)
+
+    def scene(self):
+        """Dark scenes of the copied video dim the lights, down to a faint glow for black."""
+        return max(0.05, self.clip.light) if self.copy_clip else 1.0
 
     def beat_colors(self):
         found = self.clip.colors if self.copy_clip else None
@@ -1038,6 +1158,7 @@ class MusicMatch:
         loud = float(np.sqrt(np.mean(self.mid[-2048:] ** 2)))
         self.loud_peak = max(loud, self.loud_peak * 0.995, 0.01)
         if loud < 0.002:  # silence: hold the color and fade down
+            self.steady = 0.0
             self.voice = 0.0
             return self.hue, 0.0, 0.0
 
@@ -1062,6 +1183,9 @@ class MusicMatch:
         self.voice += (target - self.voice) * (0.6 if target > self.voice else 0.25)
 
         strength = 0.3 * loud / self.loud_peak + 0.3 * self.voice + 0.6 * pulse
+        self.steady = min(1.0, (strength - 0.6 * pulse) / 0.6) ** (1 / self.gain)  # without the beat
+        if pulse in (1.0, 0.7):
+            self.last_hit = pulse
         return self.hue, self.voice, min(1.0, strength) ** (1 / self.gain)
 
     def __call__(self, step, i, dim):
@@ -1091,7 +1215,7 @@ class MusicMatch:
             flash = self.flash if (i + self.beats) % 2 == 0 else self.flash * 0.35
             color = self.beat_colors()
             color = color[i % len(color)]
-            level = 0.08 + 0.92 * flash
+            level = (0.08 + 0.92 * flash) * self.scene()
             return rgb(round(color.red() * level), round(color.green() * level),
                        round(color.blue() * level), dim)
         color = QColor.fromHsv(round(hue + side * 120) % 360, round(255 - 140 * voice), 255)
@@ -1499,12 +1623,23 @@ class PcView(QWidget):
         glow(board[0] if board else None, part(11, 12, 7, 52, 3))
         for n, color in enumerate(self.colors("RAM")[:4]):
             glow(color, part(28 + n * 11, 14, 5, 34, 2))
-        fans = self.colors("Case")[:3]
-        for n, color in enumerate(fans):
-            fan = part(79, 38 - 11 * len(fans) + 22 * n + 3, 16, 16, 8)
+        headers = {}
+        for name, color in self.lights:
+            if name.startswith("Case"):
+                headers.setdefault(name, []).append(color)
+        for n, zones in enumerate(list(headers.values())[:3]):
+            y = 41 - 11 * len(headers) + 22 * n
             hole = QPainterPath()
-            hole.addEllipse(QRectF(84, 38 - 11 * len(fans) + 22 * n + 8, 6, 6))
-            glow(color, fan.subtracted(hole))
+            hole.addEllipse(QRectF(84, y + 5, 6, 6))
+            ring = part(79, y, 16, 16, 8).subtracted(hole)
+            for k, color in enumerate(zones):
+                if len(zones) == 1:
+                    glow(color, ring)
+                else:  # one slice of the ring per zone
+                    slice_ = QPainterPath(QPointF(87, y + 8))
+                    slice_.arcTo(QRectF(77, y - 2, 20, 20), 90 - 360 * k / len(zones), -360 / len(zones))
+                    slice_.closeSubpath()
+                    glow(color, ring.intersected(slice_))
 
 
 class Hero(QFrame):
@@ -1605,7 +1740,7 @@ class MusicView(QWidget):
         for radius, alpha in ((44 + 40 * flash, 0.12 + 0.2 * flash), (46, 0.25 + 0.5 * flash)):
             for half in range(2):  # the left half is the first bulb's color
                 ring = QColor(colors[half % len(colors)])
-                ring.setAlphaF(alpha)
+                ring.setAlphaF(alpha * (self.music.scene() if self.running else 1))
                 paint.setBrush(ring)
                 paint.drawPie(QRectF(middle.x() - radius, middle.y() - radius, radius * 2, radius * 2),
                               (90 + 180 * half) * 16, 180 * 16)
@@ -1970,7 +2105,7 @@ class Window(QWidget):
         inside = QVBoxLayout(self.clip_box)
         inside.setContentsMargins(0, 0, 0, 0)
         self.clip_switch = self.switch_row(inside, "Copy the video's colors",
-                                           "Beats flash in the colors of the music video, or of the cover",
+                                           "Beats take the video's colors and dim in dark scenes. Without a video, they use the cover.",
                                            self.settings.value("copy_clip", False, type=bool))
         self.music.copy_clip = self.clip_switch.isChecked()
         self.clip_switch.toggled.connect(lambda on: (setattr(self.music, "copy_clip", on),
@@ -1985,12 +2120,16 @@ class Window(QWidget):
                                          lambda: self.stop() if self.mode() == "music" else self.listen(), "primary")
 
     def build_pc(self):
-        self.pc_rows = {}
+        self.pc_rows, self.zone_rows, self.finding = {}, {}, None
+        self.pc.finding.connect(self.zone_lit)
         self.pc_saved = json.loads(self.settings.value("pc_devices", "{}"))
         self.pc_list = self.page()
         self.build_keyboard()
         self.pc_hint = self.label(self.pc_list, "Looking for the PC's lights…")
         self.pc.found.connect(self.pc_found)
+        self.pc.places = json.loads(self.settings.value("pc_places", "{}"))
+        for key, light in self.pc_saved.items():
+            self.pc.set_parts(key, light.get("parts", 1))
         if any(light["own"] for light in self.pc_saved.values()):  # these get their color at once
             self.pc.start_server()
             for key, light in self.pc_saved.items():
@@ -2075,6 +2214,8 @@ class Window(QWidget):
         self.nav[index].setChecked(True)
         self.settings.setValue("tab", index)
         self.key_box.setVisible(self.keyboard.path() is not None)
+        if self.finding:
+            self.show_zones(None)
         if self.PAGES[index] == "PC" and not self.pc_rows:
             self.pc.start_server()
             self.pc.discover()
@@ -2102,11 +2243,11 @@ class Window(QWidget):
     def pc_found(self, lights):
         self.pc_hint.setText("Every light follows “Sync with PC”, unless you tell it to ignore the "
                              "global settings." if lights else "No lights found in this PC.")
-        for key, name in lights:
+        for key, name, size in lights:
             if key not in self.pc_rows:
-                self.pc_row(key, name)
+                self.pc_row(key, name, size)
 
-    def pc_row(self, key, name):
+    def pc_row(self, key, name, size=1):
         light = {"own": False, "color": "#a000ff", "level": 30, **self.pc_saved.get(key, {})}
         switch = self.switch_row(self.pc_list, name, "Ignore global settings", light["own"])
         controls = QWidget()
@@ -2130,10 +2271,65 @@ class Window(QWidget):
         row.addWidget(number)
         self.pc_list.addWidget(controls)
         controls.setVisible(light["own"])
+        if name.startswith("Case header"):
+            self.zone_row(key, name, size, light.get("parts", 1))
         self.pc_rows[key] = {"light": light, "swatch": swatch, "check": switch, "bar": bar}
         self.paint_swatch(key)
         switch.toggled.connect(lambda on: (controls.setVisible(on), self.pc_change(key, own=on)))
         bar.valueChanged.connect(lambda v: (number.setText(f"{v}%"), self.pc_change(key, level=v)))
+
+    def zone_row(self, key, name, size, parts):
+        """How many fans or strips share this header, and a tool to find out."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(QLabel("Zones"))
+        less = self.button(row, "−", lambda: change(-1))
+        number = QLabel(str(parts))
+        number.setFixedWidth(22)
+        number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(number)
+        more = self.button(row, "+", lambda: change(1))
+        for b, word in ((less, "Fewer"), (more, "More")):
+            b.setFixedSize(38, 34)
+            b.setStyleSheet("QPushButton { padding: 0; }")
+            b.setAccessibleName(f"{word} zones for {name}")
+        row.addStretch()
+        find = self.button(row, "Find", lambda on: self.show_zones(key if on else None))
+        find.setCheckable(True)
+        find.setToolTip("Light up one zone at a time")
+        self.pc_list.addLayout(row)
+        help_text = self.label(self.pc_list, "")
+        help_text.hide()
+        self.zone_rows[key] = (number, find, help_text)
+
+        def change(by):
+            count = min(8, size, max(0, int(number.text()) + by))
+            number.setText(str(count))
+            self.pc.set_parts(key, count)
+            self.pc_change(key, parts=count)
+
+    def show_zones(self, key):
+        """Start the Find tool for one header, or stop it with None."""
+        self.finding = key
+        for other, (_, find, help_text) in self.zone_rows.items():
+            find.setChecked(other == key)
+            find.setText("Stop" if other == key else "Find")
+            help_text.setVisible(other == key)
+        if key is not None:
+            self.pc.start_server()
+            self.zone_lit(0)
+        self.pc.set_find(key)
+
+    def zone_lit(self, part):
+        if self.finding in self.zone_rows:
+            number, _, help_text = self.zone_rows[self.finding]
+            help_text.setText(f"Zone {part + 1} of {max(1, int(number.text()))} is lit. Change the number until "
+                              "each fan or strip lights up on its own, or pick 0 if nothing does.")
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.finding:
+            self.show_zones(None)
 
     def paint_swatch(self, key):
         row = self.pc_rows[key]
@@ -2433,7 +2629,11 @@ class Window(QWidget):
                 commands.append(params)
                 if i < len(ips):
                     self.bulbs.set(ips[i], **params)
-        self.pc.show(commands, level, soft=self.effect is self.music)
+        beat = None
+        if self.effect is self.music and commands and commands[0].get("state") is not False:
+            colors, beat = self.music.for_pc(max(10, level))
+            commands = [at_level(color, level) for color in colors]
+        self.pc.show(commands, level, soft=self.effect is self.music, beat=beat)
         self.step += 1
         self.show_state()
 
