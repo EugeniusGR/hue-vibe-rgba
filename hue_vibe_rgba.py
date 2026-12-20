@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WiZ Disco: a small desktop remote for the WiZ bulbs on the local network."""
+"""Hue Vibe RGBA: a small desktop remote for the WiZ bulbs on the local network."""
 import fcntl
 import glob
 import json
@@ -390,7 +390,7 @@ class PcRgb(QObject):
             self.message.emit("Sync with PC needs OpenRGB to be installed.")
             return
         # Its own settings folder, so the user's OpenRGB settings are never rewritten.
-        folder = os.path.expanduser("~/.local/share/wizdisco/openrgb")
+        folder = os.path.expanduser("~/.local/share/hue-vibe-rgba/openrgb")
         os.makedirs(folder, exist_ok=True)
         keep_detectors(folder)
         self.server = QProcess()
@@ -443,7 +443,7 @@ class PcRgb(QObject):
             raise OSError("no OpenRGB server yet")
         self.sock.settimeout(10)
         self._ask(0, 40, struct.pack("<I", 3))  # protocol version
-        self._send(0, 50, b"WiZ Disco\0")
+        self._send(0, 50, b"Hue Vibe RGBA\0")
 
     def _controller(self, n):
         return parse_controller(self._ask(n, 1, struct.pack("<I", 3)))
@@ -1361,19 +1361,29 @@ class MusicView(QWidget):
         self.label(paint, QRectF(middle.x() - 36, 70, 72, 18), scale)
 
 
+def open_settings():
+    """The saved settings; the first time, bring over those from when this was WiZ Disco."""
+    settings = QSettings("hue-vibe-rgba", "hue-vibe-rgba")
+    if not settings.allKeys():
+        old = QSettings("wizdisco", "wizdisco")
+        for key in old.allKeys():
+            settings.setValue(key, old.value(key))
+    return settings
+
+
 class Window(QWidget):
     PAGES = ["Colors", "Effects", "Screen", "Music", "PC"]
     WIDE = 860  # from this width the controls and the pages sit side by side
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("WiZ Disco")
+        self.setWindowTitle("Hue Vibe RGBA")
         self.bulbs = Bulbs(self.refresh, self.error)
         self.effect, self.step, self.saved = None, 0, {}
         self.name, self.searched = "", False
         self.tray = None
         self.manual = None  # the last color chosen by hand, as setPilot parameters
-        self.settings = settings = QSettings("wizdisco", "wizdisco")
+        self.settings = settings = open_settings()
         self.pc = PcRgb()
         self.pc.message.connect(self.notify)
         self.timer = QTimer(self)
@@ -1518,7 +1528,7 @@ class Window(QWidget):
         head.setSpacing(12)
         words = QVBoxLayout()
         words.setSpacing(1)
-        self.title = self.label(words, "WiZ Disco", "title")
+        self.title = self.label(words, "Hue Vibe RGBA", "title")
         self.status = self.label(words, "Looking for bulbs…")
         head.addLayout(words, 1)
         self.stop_button = self.button(head, "Stop", self.stop, "stop")
@@ -1944,7 +1954,7 @@ class Window(QWidget):
                 button.running = not button.running
                 button.update()
         self.title.setText(self.name if mode != "color" else "Lights on" if lit else
-                           "Lights off" if chosen else "WiZ Disco")
+                           "Lights off" if chosen else "Hue Vibe RGBA")
         self.status.setText(self.describe(mode, chosen, lit))
 
         for button, name, text in ((self.follow_button, "screen", "Follow screen"),
@@ -2153,7 +2163,7 @@ class Window(QWidget):
                 self.present()  # no tray: don't stay invisible
             return
         self.tray = QSystemTrayIcon(tray_icon(), self)
-        self.tray.setToolTip("WiZ Disco")
+        self.tray.setToolTip("Hue Vibe RGBA")
         menu = QMenu(self)
         menu.addAction("Open", self.present)
         menu.addAction("Follow screen", self.follow)
@@ -2211,13 +2221,13 @@ def tray_icon():
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setDesktopFileName("wizdisco")
+    app.setDesktopFileName("hue-vibe-rgba")
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(tray_icon())
     hidden = "--minimized" in sys.argv
 
     # Only one copy runs: starting it again just opens the existing window.
-    name = f"wizdisco-{os.getuid()}"
+    name = f"hue-vibe-rgba-{os.getuid()}"
     other = QLocalSocket()
     other.connectToServer(name)
     if other.waitForConnected(300):
