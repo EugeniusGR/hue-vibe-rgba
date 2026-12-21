@@ -7,7 +7,7 @@ over your local network, with no cloud account and no hub.
 [**Download the latest release**](https://github.com/EugeniusGR/hue-vibe-rgba/releases/latest) ·
 [Install](#install) · [Questions](#questions)
 
-![Hue Vibe RGBA, a Linux app for WiZ bulbs: color picker, light effects and music sync](https://raw.githubusercontent.com/EugeniusGR/hue-vibe-rgba/main/docs/screenshot.png)
+![Hue Vibe RGBA, a Linux app for WiZ bulbs: screen sync styles, music sync with video colors, and PC RGB lights](https://raw.githubusercontent.com/EugeniusGR/hue-vibe-rgba/main/docs/screenshot.png)
 
 > **For WiZ bulbs, including Philips-branded bulbs that use the WiZ app.** It does not work with
 > Philips Hue bulbs or the Hue Bridge, despite the app's name. It is not affiliated with Philips,
@@ -19,16 +19,17 @@ over your local network, with no cloud account and no hub.
 - **Effects:** Disco, Rainbow, Purple gradient, Ukraine, Candle, Heartbeat, Police, Haunted house
   and Traffic light.
 - **Screen sync:** like Ambilight for your monitor, the bulbs take on the main color of the monitor you choose.
-  Five styles: Default, Gaming (quick, follows the middle of the screen), Movie (soft, skips black bars),
-  Bright (stays bright in dark scenes) and Saturated (pure, deep colors).
-  Fast updates change the lights about 25 times a second for films and videos.
+  - Five styles: Default, Gaming (quick, follows the middle of the screen), Movie (soft, skips black bars),
+    Bright (stays bright in dark scenes) and Saturated (pure, deep colors).
+  - Fast updates change the lights about 25 times a second, for films and videos.
 - **Music sync:** the bulbs follow the notes, the mood of the song, or the beat in the color of its key.
-  Beats can also copy the colors of the music video that is playing and
-  dim in its dark scenes, or use the cover. The PC's lights can show up to four of the video's colors.
-  A sensitivity slider sets how strongly the lights react.
-  Voice chat is ignored: by default Discord and Vesktop, and you can add other apps.
-  Fast updates change the lights about 25 times a second, so beats land sooner.
-  Saturated colors turn soft pastel colors into deep, pure ones.
+  - Beats can copy the colors of the music video that is playing and dim in its dark scenes, or use the
+    cover. The PC's lights show up to four of the video's colors, and each part keeps its own.
+  - Sliders for sensitivity and, in Beats, for how dark it gets between beats.
+  - Voice chat is ignored: by default Discord and Vesktop, and you can add other apps.
+  - Fast updates and Saturated colors (deep colors instead of pastel ones).
+- **Brightness offset** in Screen and Music, from −10 to +10, makes the lights brighter or darker than
+  the mode chooses.
 - **Sync with PC:** RAM, motherboard and case lights match the bulbs, through OpenRGB. Each light
   can also keep its own color, and a small live picture shows what your PC is displaying.
   Case headers can be split into zones, and beats travel through them.
@@ -78,8 +79,9 @@ your network, and you can then set their color, brightness and effects.
 **Can WiZ bulbs sync with my screen on Linux?** Yes, on Wayland compositors that work with `grim`, such
 as Hyprland and Sway. X11, GNOME and KDE Plasma are not supported for screen sync.
 
-**Can the lights react to music from any player?** Yes. The app listens to your PC's sound output, so
-it works with Spotify, a browser, games or anything else that plays through it.
+**Can the lights react to music from any player?** Yes. The app listens to the apps playing sound on
+your PC, so it works with Spotify, a browser, games or anything else. Apps you list, such as Discord,
+are left out, so voice chat doesn't move the lights.
 
 **Does it need the internet or a WiZ account?** No, apart from the optional cover download described
 under [Privacy](#privacy). You set the bulbs up once
@@ -126,7 +128,7 @@ it removes the old version and keeps your settings.
 
 ## Development
 
-Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.4.1` makes the
+Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.4.2` makes the
 release archive.
 
 The keyboard message format comes from [OpenRGB](https://openrgb.org)'s Keychron driver.

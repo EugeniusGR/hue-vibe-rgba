@@ -151,6 +151,20 @@ SCREEN_STYLES = [
 SCREEN_LOOKS = {key: look for key, _, _, look in SCREEN_STYLES}
 
 
+def shifted(params, steps, full):
+    """Brightness offset: each step adds or takes away 5% of the brightness slider (`full`),
+    on top of what the mode chose, so dark scenes and the gaps between beats move too."""
+    if not steps or "r" not in params:
+        return params
+    peak = max(params[k] for k in "rgb")
+    if not peak:
+        return params
+    now = peak / 255 * params.get("dimming", full) / full
+    bright = min(1.0, max(0.02, now + steps * 0.05)) * full  # percent
+    scale = 1.0 if bright >= 10 else bright / 10  # the bulbs go no lower than 10%: dim the color instead
+    return {**params, "dimming": max(10, round(bright)), **{k: round(params[k] * 255 / peak * scale) for k in "rgb"}}
+
+
 def hue_of(pixels):
     """Hue in degrees of each pixel (N x 3)."""
     high, low = pixels.max(1), pixels.min(1)
@@ -1239,6 +1253,7 @@ class MusicMatch:
         self.copy_clip = False  # beats take their colors from the music video
         self.tick = 0.07  # seconds between light updates; the fades below are tuned for 0.07
         self.saturated = False  # deep colors instead of pastel ones
+        self.contrast = 20  # percent: how much darker it gets between beats; 20 is the original look
         self.clip = ClipColors()
         self.last_sound = 0.0
         self.proc = QProcess()
@@ -1297,6 +1312,13 @@ class MusicMatch:
             if fits[minor, tonic] > fits[int(self.minor), self.tonic] + 0.05:
                 self.tonic, self.minor = int(tonic), bool(minor)
 
+    def between(self, base):
+        """Brightness between beats, 0-1. `base` is the level at the default 20%;
+        higher contrast goes down toward dark, lower comes up toward the beat's own brightness."""
+        if self.contrast >= 20:
+            return max(0.015, base * (100 - self.contrast) / 80)
+        return base + (1 - base) * (20 - self.contrast) / 20 * 0.6
+
     def set_sensitivity(self, percent):
         """50% is neutral; 100% reacts to changes half as big, 0% would need twice as big."""
         self.gain = 2 ** ((percent - 50) / 50)
@@ -1304,7 +1326,7 @@ class MusicMatch:
     def for_pc(self, dim):
         """(two or more colors, beat) for the PC, where beats travel instead of flashing everywhere."""
         if self.mode == "beats":
-            floor, many = 0.3, self.clip.many if self.copy_clip else None
+            floor, many = self.between(0.3), self.clip.many if self.copy_clip else None
             found = many or [color.getRgb()[:3] for color in self.beat_colors()]
             # The PC has more zones than there are bulbs, so it can show more of the video's colors.
             colors = [tuple(v * self.scene() for v in found[i % len(found)]) for i in range(max(2, len(found)))]
@@ -1379,7 +1401,8 @@ class MusicMatch:
     def analyse(self):
         """One light update: returns (hue 0-360, vocals 0-1, strength 0-1)."""
         n = self.tick / 0.07  # faster updates take smaller steps, so the look stays the same
-        pulse, self.pulse = self.pulse, self.pulse * 0.65 ** n
+        sharp = (self.contrast / 20) ** 0.5 if self.mode == "beats" else 1.0  # high contrast: short, crisp beats
+        pulse, self.pulse = self.pulse, self.pulse * 0.65 ** (n * sharp)
         self.flash = pulse
         loud = float(np.sqrt(np.mean(self.mid[-2048:] ** 2)))
         self.loud_peak = max(loud, self.loud_peak * 0.995 ** n, 0.01)
@@ -1455,7 +1478,8 @@ class MusicMatch:
             flash = self.flash if (i + self.beats) % 2 == 0 else self.flash * 0.35
             color = self.beat_colors()
             color = color[i % len(color)]
-            level = (0.08 + 0.92 * flash) * self.scene()
+            floor = self.between(0.08)
+            level = (floor + (1 - floor) * flash) * self.scene()
             return rgb(round(color.red() * level), round(color.green() * level),
                        round(color.blue() * level), dim)
         color = QColor.fromHsv(round(hue + side * 120) % 360, round(255 - 140 * voice), 255)
@@ -2139,6 +2163,19 @@ class Window(QWidget):
         bar.box, bar.number = box, number
         return bar
 
+    def offset_slider(self, layout, key):
+        """Brightness offset, -10 to +10, saved under `key`."""
+        value = self.settings.value(key, 0, type=int)
+        bar = self.slider(layout, "Brightness offset", value)
+        bar.setRange(-10, 10)
+        bar.setPageStep(1)
+        bar.setValue(value)
+        show = lambda v: bar.number.setText(f"{v:+d}" if v else "0")
+        show(value)
+        bar.valueChanged.connect(lambda v: (show(v), self.settings.setValue(key, v)))
+        bar.setToolTip("Makes the lights brighter or darker than this mode would choose. Each step is 5%")
+        return bar
+
     def switch_row(self, layout, title, detail, on):
         row = QHBoxLayout()
         words = QVBoxLayout()
@@ -2324,6 +2361,7 @@ class Window(QWidget):
         column.addLayout(grid)
         style = self.settings.value("screen_style", "default")
         self.screen.style = style if style in SCREEN_LOOKS else "default"
+        self.screen_offset = self.offset_slider(column, "screen_offset")
         self.fast_switch = self.switch_row(
             column, "Fast updates", "About 25 times a second instead of 8, for films and videos. "
             "Uses more CPU, so games may lose a few frames", self.settings.value("fast_screen", False, type=bool))
@@ -2356,6 +2394,7 @@ class Window(QWidget):
         percent = self.settings.value("sensitivity", 50, type=int)
         self.sensitivity = self.slider(column, "Sensitivity", percent // 10, step=10)
         self.sensitivity.setToolTip("Higher reacts to quieter sounds and softer beats")
+        self.music_offset = self.offset_slider(column, "music_offset")
         self.music.set_sensitivity(percent)
         self.sensitivity.valueChanged.connect(
             lambda v: (self.music.set_sensitivity(v * 10), self.settings.setValue("sensitivity", v * 10)))
@@ -2363,6 +2402,13 @@ class Window(QWidget):
         self.clip_box.setObjectName("clear")
         inside = QVBoxLayout(self.clip_box)
         inside.setContentsMargins(0, 0, 0, 0)
+        inside.setSpacing(12)
+        contrast = self.settings.value("beat_contrast", 20, type=int)
+        self.contrast = self.slider(inside, "Beat contrast", contrast // 10, step=10)
+        self.contrast.setToolTip("Higher makes the lights darker between beats, so each beat stands out more")
+        self.music.contrast = contrast
+        self.contrast.valueChanged.connect(
+            lambda v: (setattr(self.music, "contrast", v * 10), self.settings.setValue("beat_contrast", v * 10)))
         self.clip_switch = self.switch_row(inside, "Copy the video's colors",
                                            "Beats take the video's colors and dim in dark scenes. Without a video, they use the cover.",
                                            self.settings.value("copy_clip", False, type=bool))
@@ -2943,19 +2989,21 @@ class Window(QWidget):
     def tick(self):
         slider = {self.screen: self.screen_dim, self.music: self.music_dim}.get(self.effect, self.dim)
         level = slider.value()
+        offset = {self.screen: self.screen_offset, self.music: self.music_offset}.get(self.effect)
+        steps = offset.value() if offset else 0
         ips, commands = self.selected(), []
         # Always work out two colors, so the PC can follow with no bulbs chosen.
         for i in range(max(2, len(ips))):
             params = self.effect(self.step, i, max(10, level))
             if params:
-                params = at_level(params, level)
+                params = at_level(shifted(params, steps, max(10, level)), level)
                 commands.append(params)
                 if i < len(ips):
                     self.bulbs.set(ips[i], **params)
         beat = None
         if self.effect is self.music and commands and commands[0].get("state") is not False:
             colors, beat = self.music.for_pc(max(10, level))
-            commands = [at_level(color, level) for color in colors]
+            commands = [at_level(shifted(color, steps, max(10, level)), level) for color in colors]
         self.pc.quick = ((self.effect is self.screen and self.fast_switch.isChecked())
                          or (self.effect is self.music and self.music_fast.isChecked()))
         self.pc.show(commands, level, soft=self.effect is self.music, beat=beat)
