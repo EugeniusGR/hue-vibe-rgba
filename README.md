@@ -19,10 +19,16 @@ over your local network, with no cloud account and no hub.
 - **Effects:** Disco, Rainbow, Purple gradient, Ukraine, Candle, Heartbeat, Police, Haunted house
   and Traffic light.
 - **Screen sync:** like Ambilight for your monitor, the bulbs take on the main color of the monitor you choose.
+  Five styles: Default, Gaming (quick, follows the middle of the screen), Movie (soft, skips black bars),
+  Bright (stays bright in dark scenes) and Saturated (pure, deep colors).
+  Fast updates change the lights about 25 times a second for films and videos.
 - **Music sync:** the bulbs follow the notes, the mood of the song, or the beat in the color of its key.
   Beats can also copy the colors of the music video that is playing and
   dim in its dark scenes, or use the cover.
   A sensitivity slider sets how strongly the lights react.
+  Voice chat is ignored: by default Discord and Vesktop, and you can add other apps.
+  Fast updates change the lights about 25 times a second, so beats land sooner.
+  Saturated colors turn soft pastel colors into deep, pure ones.
 - **Sync with PC:** RAM, motherboard and case lights match the bulbs, through OpenRGB. Each light
   can also keep its own color, and a small live picture shows what your PC is displaying.
   Case headers can be split into zones, and beats travel through them.
@@ -58,7 +64,7 @@ Some features need one more program:
 | Feature | Needs |
 |---|---|
 | Follow screen | `grim`, on a Wayland compositor that supports it, such as Hyprland or Sway |
-| Follow music | `parec`, with PulseAudio or PipeWire |
+| Follow music | PipeWire (`pw-record`, `pw-dump`, `pw-link`), or `parec` with PulseAudio. Ignoring apps needs PipeWire |
 | Colors from a music video | Hyprland, `hyprctl` and `grim` 1.5 or newer. Elsewhere it uses the cover |
 | Sync with PC | `openrgb`, with permission to reach your hardware |
 
@@ -120,7 +126,7 @@ it removes the old version and keeps your settings.
 
 ## Development
 
-Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.3.0` makes the
+Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.4.0` makes the
 release archive.
 
 The keyboard message format comes from [OpenRGB](https://openrgb.org)'s Keychron driver.

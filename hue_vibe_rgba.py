@@ -29,7 +29,7 @@ from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QImage, QLinearGrad
                          QPainterPath, QPen, QPixmap, QRadialGradient)
 from PyQt6.QtNetwork import (QAbstractSocket, QHostAddress, QLocalServer, QLocalSocket,
                              QNetworkInterface, QUdpSocket)
-from PyQt6.QtWidgets import (QAbstractButton, QApplication, QBoxLayout, QColorDialog, QComboBox,
+from PyQt6.QtWidgets import (QAbstractButton, QApplication, QBoxLayout, QColorDialog, QComboBox, QLineEdit,
                              QFrame,
                              QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea,
                              QSizePolicy, QSlider, QSystemTrayIcon, QVBoxLayout, QWidget)
@@ -138,35 +138,75 @@ def at_level(params, level):
     return params
 
 
-def sample_grid(ppm, every):
-    """Shrink a PPM image by keeping every Nth pixel across and down."""
-    _, size, _, pixels = ppm.split(b"\n", 3)
-    width, height = map(int, size.split())
-    view = memoryview(pixels)
-    picked = b"".join(bytes(view[o:o + 3]) for y in range(0, height, every)
-                      for o in range(y * width * 3, (y + 1) * width * 3, every * 3))
-    return b"P6\n%d %d\n255\n" % (len(range(0, width, every)), len(range(0, height, every))) + picked
+# key, name, description; then how strongly colors are boosted, how many seconds a change takes,
+# how the lights follow dark and bright scenes (center, spread), and what else the style does.
+SCREEN_STYLES = [
+    ("default", "Default", "Balanced colors", dict(boost=1.6, ease=0.075, light=(0.5, 1.5))),
+    ("gaming", "Gaming", "Quick, action in the middle", dict(boost=1.8, ease=0.03, light=(0.4, 1.0), middle=True, one=True)),
+    ("movie", "Movie", "Soft, skips black bars", dict(boost=1.3, ease=0.35, light=(0.4, 2.2), bars=True)),
+    ("bright", "Bright", "Stays bright in dark scenes", dict(boost=1.4, ease=0.12, light=None, white=0.15)),
+    ("saturated", "Saturated", "Pure, deep colors", dict(boost=1.6, ease=0.075, light=(0.5, 1.5), pure=True, one=True)),
+]
+SCREEN_LOOKS = {key: look for key, _, _, look in SCREEN_STYLES}
 
 
-def screen_color(ppm, stride=12):
-    """One color for a binary PPM image: (r, g, b) at full strength, and lightness 0..1."""
-    _, size, _, pixels = ppm.split(b"\n", 3)
-    totals, weights, light, count = [0.0, 0.0, 0.0], 0.0, 0, 0
-    for n in range(0, len(pixels) - 2, stride):  # 12 bytes = every 4th pixel
-        px = pixels[n:n + 3]
-        high, low = max(px), min(px)
-        weight = 0.02 + ((high - low) / 255) ** 3  # vivid areas count more than grey ones
-        totals = [t + v * weight for t, v in zip(totals, px)]
-        weights += weight
-        light += high
-        count += 1
-    color = [t / weights for t in totals]
-    peak = max(color)
+def hue_of(pixels):
+    """Hue in degrees of each pixel (N x 3)."""
+    high, low = pixels.max(1), pixels.min(1)
+    spread = np.maximum(high - low, 1e-6)
+    r, g, b = pixels.T
+    return np.where(high == r, (g - b) / spread % 6,
+                    np.where(high == g, (b - r) / spread + 2, (r - g) / spread + 4)) * 60 % 360
+
+
+def deepen(params):
+    """Saturated colors: the same hue and strength with the grey taken out, so pastels become deep."""
+    if "r" not in params:
+        return params
+    channels = [params[k] for k in "rgb"]
+    peak, low = max(channels), min(channels)
+    if peak - low < 6:  # white or grey has no hue to keep
+        return params
+    return {**params, **{k: round(((c - low) / (peak - low)) ** 2 * peak) for k, c in zip("rgb", channels)}}
+
+
+def screen_color(image, style="default"):
+    """One color for a picture (height x width x 3 array): (r, g, b) at full strength, and lightness 0..1."""
+    look = SCREEN_LOOKS.get(style, SCREEN_LOOKS["default"])
+    pixels = image.astype(np.float32)
+    if look.get("bars"):  # leave out the black bars above, below or beside a film
+        rows, cols = pixels.max(axis=(1, 2)) >= 16, pixels.max(axis=(0, 2)) >= 16
+        if rows.any() and cols.any():
+            pixels = pixels[rows][:, cols]
+    high, low = pixels.max(-1), pixels.min(-1)
+    weight = 0.02 + ((high - low) / 255) ** 3  # vivid areas count more than grey ones
+    if look.get("middle"):  # the action is in the middle; menus and maps sit at the edges
+        down = np.abs(np.linspace(-1, 1, weight.shape[0]))[:, None]
+        across = np.abs(np.linspace(-1, 1, weight.shape[1]))[None, :]
+        weight = weight * np.clip(1.1 - np.maximum(down, across), 0.02, 1) ** 2
+    if look.get("one"):  # the strongest hue wins, instead of a blend of two (red and green make yellow)
+        flat, weight = pixels.reshape(-1, 3), weight.reshape(-1)
+        hue = hue_of(flat)
+        bins = np.bincount((hue // 10).astype(int) % 36, weight * ((high - low).reshape(-1) > 12), 36)
+        if bins.max() > 0.05 * weight.sum():  # a colorful picture, not a grey one
+            bins = bins + (np.roll(bins, 1) + np.roll(bins, -1)) / 2
+            near = np.abs((hue - bins.argmax() * 10 - 5 + 180) % 360 - 180) < 25
+            pixels, weight = flat[near], weight[near]
+    color = (pixels.reshape(-1, 3) * weight.reshape(-1, 1)).sum(0) / weight.sum()
+    peak, lowest = float(color.max()), float(color.min())
     if peak < 8:  # black screen
-        return (255, 140, 40), 0.0
-    boosted = tuple(max(0.0, 255 - (peak - c) * 255 / peak * 1.6) for c in color)
-    contrast = min(1.0, max(0.0, (light / count / 255 - 0.5) * 1.5 + 0.5))
-    return boosted, contrast
+        return (255, 140, 40), (1.0 if look["light"] is None else 0.0)
+    if look.get("pure") and peak - lowest > 6:  # keep only the hue, deepened: no grey, full strength
+        boosted = ((color - lowest) / (peak - lowest)) ** 2 * 255
+    else:
+        boosted = np.maximum(0.0, 255 - (peak - color) * 255 / peak * look["boost"])
+    if look.get("white"):
+        boosted = boosted + (255 - boosted) * look["white"]
+    if look["light"] is None:
+        return tuple(float(c) for c in boosted), 1.0
+    middle, spread = look["light"]
+    lightness = min(1.0, max(0.0, (float(high.mean()) / 255 - middle) * spread + 0.5))
+    return tuple(float(c) for c in boosted), lightness
 
 
 class Reader:
@@ -346,6 +386,7 @@ class PcRgb(QObject):
         self.brightness = 0.3  # the PC's own slider
         self.live = False  # True while our colors, not the PC's own look, are showing
         self.soft = False  # fade between colors instead of jumping
+        self.quick = False  # send as often as the hardware takes it (fast screen updates)
 
     # Called by the window.
     def enable(self, on):
@@ -662,7 +703,7 @@ class PcRgb(QObject):
                     shown, failures = wanted, 0
                 time.sleep(0.5)
                 continue
-            time.sleep(0.04 if soft else 0.09)  # fades need more, smaller steps
+            time.sleep(0.025 if self.quick else 0.04 if soft else 0.09)  # fades need more, smaller steps
 
 
 # The keyboard's own effects: (name, number, uses the chosen color).
@@ -773,12 +814,17 @@ class Keyboard(QObject):
 
 
 class ScreenMatch:
-    """Effect that follows the colors on one monitor. Captures are analysed, never saved."""
+    """Effect that follows the colors on one monitor. Captures are analysed, never saved.
+
+    grim takes the picture at full size: asking it to shrink the picture costs far more CPU
+    than reading every 8th pixel here."""
 
     def __init__(self, on_error):
         self.on_error = on_error
         self.output, self.color, self.light = "", None, 0.0
-        self.performance = False
+        self.style = "default"
+        self.every = 8  # read every 8th pixel across and down
+        self.last = 0.0
         self.proc = QProcess()
         self.proc.finished.connect(self._done)
         self.proc.errorOccurred.connect(lambda _: on_error("Could not run grim (screen capture)."))
@@ -788,10 +834,7 @@ class ScreenMatch:
 
     def __call__(self, step, i, dim):
         if i == 0 and self.proc.state() == QProcess.ProcessState.NotRunning:
-            # Letting grim shrink the image is what costs CPU, so performance
-            # mode takes it full size and samples it here instead.
-            shrink = [] if self.performance else ["-s", "0.05"]
-            self.proc.start("grim", [*shrink, "-t", "ppm", "-o", self.output, "-"])
+            self.proc.start("grim", ["-t", "ppm", "-o", self.output, "-"])
         if self.color is None:
             return None  # first capture still running
         r, g, b = (round(c) for c in self.color)
@@ -799,18 +842,25 @@ class ScreenMatch:
 
     def _done(self, code, _):
         data = bytes(self.proc.readAllStandardOutput())
-        if code or not data.startswith(b"P6"):
+        try:
+            kind, size, _, pixels = data.split(b"\n", 3)
+            width, height = map(int, size.split())
+            image = np.frombuffer(pixels, np.uint8, width * height * 3).reshape(height, width, 3)
+        except ValueError:
+            kind = None
+        if code or kind != b"P6":
             self.on_error(f"Could not capture monitor {self.output}.")
             return
-        if data.split(b"\n", 2)[1] != b"128 72" and self.performance:
-            color, light = screen_color(sample_grid(data, 50), stride=3)
-        else:
-            color, light = screen_color(data)
+        color, light = screen_color(image[::self.every, ::self.every], self.style)
+        now = time.monotonic()
         if self.color is None:
             self.color, self.light = color, light
-        else:  # a little easing hides capture-to-capture jitter
-            self.color = tuple(a + (b - a) * 0.8 for a, b in zip(self.color, color))
-            self.light += (light - self.light) * 0.8
+        else:  # a little easing hides capture-to-capture jitter; films get more
+            tau = SCREEN_LOOKS.get(self.style, SCREEN_LOOKS["default"])["ease"]
+            k = 1 - math.exp(-(now - self.last) / tau)
+            self.color = tuple(a + (b - a) * k for a, b in zip(self.color, color))
+            self.light += (light - self.light) * k
+        self.last = now
 
 
 RATE, WINDOW, SHORT, HOP = 22050, 4096, 1024, 512  # beats are checked every 23 ms
@@ -1013,6 +1063,90 @@ class ClipColors:
                             .reshape(64, -1)[:, :192].reshape(64, 64, 3))
 
 
+OWN_NODE = "hue-vibe-rgba-listener"
+
+
+class AppSound:
+    """Listens to every app's sound except the ignored ones, using PipeWire.
+
+    The recorder starts with nothing connected, and a background thread connects each
+    app that plays sound to it and disconnects any that should be ignored."""
+
+    def __init__(self):
+        self.ignore = []  # lowercase parts of app names
+        self.heard, self.skipped = [], []  # app names, for the window to show
+        self.running = False
+
+    @staticmethod
+    def available():
+        return all(shutil.which(tool) for tool in ("pw-record", "pw-dump", "pw-link"))
+
+    @staticmethod
+    def command():
+        return "pw-record", ["--raw", f"--rate={RATE}", "--channels=2", "--format=s16", "--latency=15ms",
+                             "-P", f"{{ node.autoconnect = false node.name = {OWN_NODE} "
+                                   "media.class = Stream/Input/Audio }", "-"]
+
+    def start(self):
+        if not self.running:
+            self.running = True
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+
+    def ignored(self, props):
+        names = " ".join(str(props.get(key, "")) for key in
+                         ("application.name", "application.process.binary", "application.id", "node.name"))
+        return any(part in names.lower() for part in self.ignore)
+
+    def _run(self):
+        while self.running:
+            try:
+                self._connect()
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+                pass  # try again shortly
+            time.sleep(1.5)
+
+    def _connect(self):
+        done = subprocess.run(["pw-dump"], capture_output=True, timeout=5)
+        objects = json.loads(done.stdout)
+        nodes = {o["id"]: o["info"]["props"] for o in objects if o["type"].endswith(":Node") and o.get("info")}
+        ports = {}  # node id -> {channel: port id}, per direction
+        for o in objects:
+            if o["type"].endswith(":Port") and o.get("info"):
+                props = o["info"]["props"]
+                ports.setdefault((props.get("node.id"), props.get("port.direction")), {})[
+                    str(props.get("audio.channel", "MONO"))] = o["id"]
+        ours = next((n for n, p in nodes.items() if p.get("node.name") == OWN_NODE), None)
+        inputs = ports.get((ours, "in"), {})
+        if ours is None or "FL" not in inputs:
+            return
+        wanted, heard, skipped = set(), [], []
+        for node, props in nodes.items():
+            if props.get("media.class") != "Stream/Output/Audio" or node == ours:
+                continue
+            name = str(props.get("application.name") or props.get("node.name") or "an app")
+            if "webrtc" in name.lower():  # voice chat names its sound after the library it uses
+                name = str(props.get("application.process.binary") or name)
+            if self.ignored(props):
+                skipped.append(name)
+                continue
+            heard.append(name)
+            outputs = ports.get((node, "out"), {})
+            for channel in ("FL", "FR"):
+                source = outputs.get(channel) or outputs.get("MONO")
+                if source and channel in inputs:
+                    wanted.add((source, inputs[channel]))
+        linked = {(o["info"]["output-port-id"], o["info"]["input-port-id"]) for o in objects
+                  if o["type"].endswith(":Link") and o.get("info") and o["info"]["input-node-id"] == ours}
+        for source, target in wanted - linked:
+            subprocess.run(["pw-link", str(source), str(target)], capture_output=True, timeout=5)
+        for source, target in linked - wanted:
+            subprocess.run(["pw-link", "-d", str(source), str(target)], capture_output=True, timeout=5)
+        self.heard, self.skipped = sorted(set(heard)), sorted(set(skipped))
+
+
 class MusicMatch:
     """Effect driven by what the PC is playing. Sound is analysed, never saved.
 
@@ -1024,6 +1158,8 @@ class MusicMatch:
         self.off_in_silence = False
         self.gain = 1.0  # from the sensitivity slider
         self.copy_clip = False  # beats take their colors from the music video
+        self.tick = 0.07  # seconds between light updates; the fades below are tuned for 0.07
+        self.saturated = False  # deep colors instead of pastel ones
         self.clip = ClipColors()
         self.last_sound = 0.0
         self.proc = QProcess()
@@ -1032,6 +1168,10 @@ class MusicMatch:
         self.idle = QTimer()  # stops listening once the effect is no longer ticking
         self.idle.setSingleShot(True)
         self.idle.timeout.connect(self.proc.kill)
+        self.apps = AppSound()
+        self.proc.finished.connect(lambda *_: self.apps.stop())
+        self.idle.timeout.connect(self.apps.stop)
+        self.last_data = 0.0
         freqs = np.fft.rfftfreq(WINDOW, 1 / RATE)
         self.freqs = freqs
         self.note_bins = (freqs >= 110) & (freqs <= 2000)
@@ -1059,13 +1199,13 @@ class MusicMatch:
     def mood(self, chroma, mid):
         """Follow the song over several seconds: how energetic, and how major."""
         self.heard += 1
-        blend = max(0.012, 1 / self.heard)  # quick at first, then about 6 s
+        blend = max(1 - 0.988 ** (self.tick / 0.07), 1 / self.heard)  # quick at first, then about 6 s
         self.key += (chroma / (chroma.sum() or 1) - self.key) * blend
         power = mid[1:]
         centre = float((self.freqs[1:] * power).sum() / (power.sum() or 1))
         self.treble += (centre - self.treble) * blend
         beats, self.counted = self.beats - self.counted, self.beats
-        self.rate += (beats / 0.07 - self.rate) * blend  # beats per second
+        self.rate += (beats / self.tick - self.rate) * blend  # beats per second
         self.energy = min(1.0, 0.65 * self.rate / 2 + 0.35 * self.treble / 2000)
 
         if self.key.std() > 0:
@@ -1097,7 +1237,10 @@ class MusicMatch:
             colors = [tuple(v * level for v in QColor.fromHsv(round(hue + (i + side) % 2 * 120) % 360,
                                                               round(255 - 140 * voice), 255).getRgb()[:3])
                       for i in range(2)]
-        return [rgb(*(round(v) for v in c), dim) for c in colors], (self.beats, self.last_hit, floor)
+        colors = [rgb(*(round(v) for v in c), dim) for c in colors]
+        if self.saturated:
+            colors = [deepen(c) for c in colors]
+        return colors, (self.beats, self.last_hit, floor)
 
     def scene(self):
         """Dark scenes of the copied video dim the lights, down to a faint glow for black."""
@@ -1122,10 +1265,11 @@ class MusicMatch:
 
     def _failed(self, error):
         if error == QProcess.ProcessError.FailedToStart:
-            self.on_error("Could not run parec (audio capture).")
+            self.on_error(f"Could not run {self.proc.program()} (audio capture).")
 
     def _read(self):
         data = self.pending + bytes(self.proc.readAllStandardOutput())
+        self.last_data = time.monotonic()
         step = HOP * 4  # stereo, 16 bit
         whole = len(data) // step * step
         self.pending = data[whole:]
@@ -1153,10 +1297,11 @@ class MusicMatch:
 
     def analyse(self):
         """One light update: returns (hue 0-360, vocals 0-1, strength 0-1)."""
-        pulse, self.pulse = self.pulse, self.pulse * 0.65
+        n = self.tick / 0.07  # faster updates take smaller steps, so the look stays the same
+        pulse, self.pulse = self.pulse, self.pulse * 0.65 ** n
         self.flash = pulse
         loud = float(np.sqrt(np.mean(self.mid[-2048:] ** 2)))
-        self.loud_peak = max(loud, self.loud_peak * 0.995, 0.01)
+        self.loud_peak = max(loud, self.loud_peak * 0.995 ** n, 0.01)
         if loud < 0.002:  # silence: hold the color and fade down
             self.steady = 0.0
             self.voice = 0.0
@@ -1166,21 +1311,22 @@ class MusicMatch:
         mid = np.abs(np.fft.rfft(self.mid * window)) ** 2
         side = np.abs(np.fft.rfft(self.side * window)) ** 2
         chroma = np.bincount(self.pitch, mid[self.note_bins], 12)
-        self.notes = 0.65 * self.notes + 0.35 * chroma / (chroma.sum() or 1)
+        keep = 0.65 ** n
+        self.notes = keep * self.notes + (1 - keep) * chroma / (chroma.sum() or 1)
         self.mood(chroma, mid)
         best = int(self.notes.argmax())
         if self.notes[best] > self.notes[self.note] * 1.08:  # ignore near ties
             self.note = best
         turn = (self.note * 30 - self.hue + 180) % 360 - 180  # shortest way round
-        self.hue = (self.hue + turn * 0.3) % 360
+        self.hue = (self.hue + turn * (1 - 0.7 ** n)) % 360
 
         # Singers are usually mixed dead centre: what is in the middle but not
         # at the sides, within the range of a voice.
         centre = max(0.0, float(mid[self.voice_bins].sum() - 2 * side[self.voice_bins].sum()))
         centre = centre ** 0.5
-        self.voice_peak = max(centre, self.voice_peak * 0.995, 1.0)
+        self.voice_peak = max(centre, self.voice_peak * 0.995 ** n, 1.0)
         target = centre / self.voice_peak
-        self.voice += (target - self.voice) * (0.6 if target > self.voice else 0.25)
+        self.voice += (target - self.voice) * (1 - (0.4 if target > self.voice else 0.75) ** n)
 
         strength = 0.3 * loud / self.loud_peak + 0.3 * self.voice + 0.6 * pulse
         self.steady = min(1.0, (strength - 0.6 * pulse) / 0.6) ** (1 / self.gain)  # without the beat
@@ -1189,12 +1335,25 @@ class MusicMatch:
         return self.hue, self.voice, min(1.0, strength) ** (1 / self.gain)
 
     def __call__(self, step, i, dim):
+        params = self._light(i, dim)
+        return deepen(params) if self.saturated else params
+
+    def _light(self, i, dim):
         self.idle.start(1000)
         if self.proc.state() == QProcess.ProcessState.NotRunning:
             self.reset()
             self.last_sound = time.monotonic()
-            self.proc.start("parec", ["-d", "@DEFAULT_MONITOR@", "--format=s16le", "--channels=2",
-                                      f"--rate={RATE}", "--latency-msec=15", "--raw"])
+            if self.apps.available():  # every app's sound except the ignored ones
+                self.proc.start(*self.apps.command())
+                self.apps.start()
+            else:  # everything the PC plays
+                self.proc.start("parec", ["-d", "@DEFAULT_MONITOR@", "--format=s16le", "--channels=2",
+                                          f"--rate={RATE}", "--latency-msec=15", "--raw"])
+            self.last_data = time.monotonic()
+        quiet = time.monotonic() - self.last_data
+        if quiet > 0.2:  # PipeWire sends nothing while no app is connected: that is silence
+            self.feed(np.zeros((min(RATE, int(quiet * RATE)) // HOP * HOP, 2)))
+            self.last_data = time.monotonic()
         if i == 0 or not hasattr(self, "frame"):
             self.frame = self.analyse()
         hue, voice, strength = self.frame
@@ -1319,6 +1478,8 @@ QComboBox { background: #262633; border: 1px solid #363648; border-radius: 10px;
 QComboBox:hover { background: #313142; }
 QComboBox:focus { border-color: #c9adff; }
 QComboBox QAbstractItemView { background: #262633; border: 1px solid #363648; selection-background-color: #33254f; }
+QLineEdit { background: #262633; border: 1px solid #363648; border-radius: 10px; padding: 8px 12px; }
+QLineEdit:focus { border-color: #c9adff; }
 QSlider { background: transparent; min-height: 22px; }
 QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #363648; }
 QSlider::sub-page:horizontal { border-radius: 3px; background: #a06bff; }
@@ -2069,11 +2230,28 @@ class Window(QWidget):
         names = [card.output for card in self.monitors]
         main = QApplication.primaryScreen().name() if names else ""
         self.output = next((n for n in (self.settings.value("monitor", main), *names) if n in names), "")
-        fast = self.switch_row(column, "Performance mode", "Uses less CPU by reading every 50th pixel",
-                               self.settings.value("performance", False, type=bool))
-        self.screen.performance = fast.isChecked()
-        fast.toggled.connect(lambda on: (setattr(self.screen, "performance", on),
-                                         self.settings.setValue("performance", on)))
+        self.label(column, "Style", "section")
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.screen_styles = []
+        for n, (key, text, detail, _) in enumerate(SCREEN_STYLES):
+            card = StyleCard(text, detail)
+            card.clicked.connect(lambda _=False, k=key: self.set_screen_style(k))
+            # Three across, then two wider ones below.
+            grid.addWidget(card, n // 3, n * 2 if n < 3 else (n - 3) * 3, 1, 2 if n < 3 else 3)
+            self.screen_styles.append((card, key))
+        column.addLayout(grid)
+        style = self.settings.value("screen_style", "default")
+        self.screen.style = style if style in SCREEN_LOOKS else "default"
+        self.fast_switch = self.switch_row(
+            column, "Fast updates", "About 25 times a second instead of 8, for films and videos. "
+            "Uses more CPU, so games may lose a few frames", self.settings.value("fast_screen", False, type=bool))
+        self.saver_switch = self.switch_row(
+            column, "Performance mode", "Uses less CPU by checking the screen 4 times a second",
+            self.settings.value("performance", False, type=bool) and not self.fast_switch.isChecked())
+        self.fast_switch.toggled.connect(lambda on: self.set_screen_speed("fast_screen", on))
+        self.saver_switch.toggled.connect(lambda on: self.set_screen_speed("performance", on))
+        self.set_screen_speed(None, False)
         self.follow_button = self.button(column, "Follow screen",
                                          lambda: self.stop() if self.mode() == "screen" else self.follow(), "primary")
 
@@ -2111,11 +2289,30 @@ class Window(QWidget):
         self.clip_switch.toggled.connect(lambda on: (setattr(self.music, "copy_clip", on),
                                                      self.settings.setValue("copy_clip", on), self.show_state()))
         column.addWidget(self.clip_box)
+        self.label(column, "Ignore sound from", "section")
+        self.ignore_field = QLineEdit(self.settings.value("ignore_apps", "Discord, Vesktop"))
+        self.ignore_field.setAccessibleName("Apps to ignore")
+        self.ignore_field.setPlaceholderText("App names, separated by commas")
+        self.ignore_field.textChanged.connect(self.set_ignored)
+        column.addWidget(self.ignore_field)
+        self.sources = self.label(column, "" if AppSound.available() else
+                                  "Needs PipeWire. Without it, the lights react to everything the PC plays.")
+        self.set_ignored(self.ignore_field.text())
         dark = self.switch_row(column, "Lights off in silence", "They come back when the sound does",
                                self.settings.value("off_in_silence", False, type=bool))
         self.music.off_in_silence = dark.isChecked()
         dark.toggled.connect(lambda on: (setattr(self.music, "off_in_silence", on),
                                          self.settings.setValue("off_in_silence", on)))
+        deep = self.switch_row(column, "Saturated colors", "Deep, pure colors instead of soft pastel ones",
+                               self.settings.value("music_saturated", False, type=bool))
+        self.music.saturated = deep.isChecked()
+        deep.toggled.connect(lambda on: (setattr(self.music, "saturated", on),
+                                         self.settings.setValue("music_saturated", on)))
+        self.music_saturated = deep
+        self.music_fast = self.switch_row(
+            column, "Fast updates", "About 25 times a second instead of 14: beats land sooner and fades "
+            "look smoother. Uses a little more CPU", self.settings.value("fast_music", False, type=bool))
+        self.music_fast.toggled.connect(self.set_music_speed)
         self.listen_button = self.button(column, "Follow music",
                                          lambda: self.stop() if self.mode() == "music" else self.listen(), "primary")
 
@@ -2456,7 +2653,16 @@ class Window(QWidget):
             card.setChecked(mode == "effect" and func is self.effect)
         for card, style in self.styles:
             card.setChecked(style == self.music.mode)
+        for card, style in self.screen_styles:
+            card.setChecked(style == self.screen.style)
         self.clip_box.setVisible(self.music.mode == "beats")
+        if AppSound.available():
+            apps = self.music.apps
+            heard = ", ".join(apps.heard) or "nothing yet"
+            text = (f"Listening to {heard}" + (f". Ignoring {', '.join(apps.skipped)}." if apps.skipped else ".")
+                    if mode == "music" else "Voice chat and other apps listed here don't move the lights.")
+            if self.sources.text() != text:
+                self.sources.setText(text)
         first = looks[chosen[0]] if chosen else (QColor("#2a2a36"), 0.0)
         for card in self.monitors:
             card.setChecked(card.output == self.output)
@@ -2484,15 +2690,18 @@ class Window(QWidget):
 
     def describe(self, mode, chosen, lit):
         if mode == "screen":
-            return next((c.text() for c in self.monitors if c.output == self.output), self.output)
+            monitor = next((c.text() for c in self.monitors if c.output == self.output), self.output)
+            style = next(name for key, name, _, _ in SCREEN_STYLES if key == self.screen.style)
+            return f"{monitor} · {style}" + (" · fast" if self.fast_switch.isChecked() else "")
         if mode == "music":
             if not getattr(self.music, "frame", (0, 0, 0))[2]:
                 return "Waiting for sound"
             if self.music.mode == "beats" and self.music.copy_clip:
                 return {"video": "Colors from the video", "cover": "Colors from the cover"}.get(
                     self.music.clip.source, f"No video or cover found. Key: {self.music.key_name()}")
+            fast = " · fast" if self.music_fast.isChecked() else ""
             return {"mood": f"Mood: {self.music.mood_name()}", "beats": f"Key: {self.music.key_name()}"
-                    }.get(self.music.mode, f"Main note: {NOTES[self.music.note]}")
+                    }.get(self.music.mode, f"Main note: {NOTES[self.music.note]}") + fast
         if mode == "effect":
             return next((e[3] for e in EFFECTS if e[1] is self.effect), "")
         if not self.checks:
@@ -2585,18 +2794,51 @@ class Window(QWidget):
         else:
             self.start(name, func, ms)
 
+    def screen_ms(self):
+        return 40 if self.fast_switch.isChecked() else 250 if self.saver_switch.isChecked() else 120
+
     def follow(self):
         self.screen.reset(self.output)
-        self.start("Following screen", self.screen, 120)
+        self.start("Following screen", self.screen, self.screen_ms())
+
+    def set_screen_speed(self, key, on):
+        """Fast updates and performance mode are opposites: turning one on turns the other off."""
+        if key:
+            self.settings.setValue(key, on)
+            other = self.saver_switch if key == "fast_screen" else self.fast_switch
+            if on and other.isChecked():
+                other.setChecked(False)
+        self.screen.every = 16 if self.saver_switch.isChecked() else 8
+        if self.mode() == "screen":
+            self.timer.setInterval(self.screen_ms())
+
+    def set_screen_style(self, key):
+        self.screen.style = key
+        self.settings.setValue("screen_style", key)
+        self.show_state()
+
+    def music_ms(self):
+        return 40 if self.music_fast.isChecked() else 70
 
     def listen(self):
-        self.start("Following music", self.music, 70)
+        self.music.tick = self.music_ms() / 1000
+        self.start("Following music", self.music, self.music_ms())
+
+    def set_music_speed(self, on):
+        self.settings.setValue("fast_music", on)
+        if self.mode() == "music":
+            self.music.tick = self.music_ms() / 1000
+            self.timer.setInterval(self.music_ms())
 
     def set_monitor(self, output):
         self.output = output
         self.settings.setValue("monitor", output)
         self.screen.reset(output)
         self.show_state()
+
+    def set_ignored(self, text):
+        self.settings.setValue("ignore_apps", text)
+        self.music.apps.ignore = [part.strip().lower() for part in text.split(",") if part.strip()]
 
     def set_music_mode(self, mode):
         self.music.mode = mode
@@ -2633,6 +2875,8 @@ class Window(QWidget):
         if self.effect is self.music and commands and commands[0].get("state") is not False:
             colors, beat = self.music.for_pc(max(10, level))
             commands = [at_level(color, level) for color in colors]
+        self.pc.quick = ((self.effect is self.screen and self.fast_switch.isChecked())
+                         or (self.effect is self.music and self.music_fast.isChecked()))
         self.pc.show(commands, level, soft=self.effect is self.music, beat=beat)
         self.step += 1
         self.show_state()
