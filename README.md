@@ -24,7 +24,7 @@ over your local network, with no cloud account and no hub.
   Fast updates change the lights about 25 times a second for films and videos.
 - **Music sync:** the bulbs follow the notes, the mood of the song, or the beat in the color of its key.
   Beats can also copy the colors of the music video that is playing and
-  dim in its dark scenes, or use the cover.
+  dim in its dark scenes, or use the cover. The PC's lights can show up to four of the video's colors.
   A sensitivity slider sets how strongly the lights react.
   Voice chat is ignored: by default Discord and Vesktop, and you can add other apps.
   Fast updates change the lights about 25 times a second, so beats land sooner.
@@ -126,7 +126,7 @@ it removes the old version and keeps your settings.
 
 ## Development
 
-Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.4.0` makes the
+Everything is in `hue_vibe_rgba.py`; run it with `python3 hue_vibe_rgba.py`. `./build.sh 1.4.1` makes the
 release archive.
 
 The keyboard message format comes from [OpenRGB](https://openrgb.org)'s Keychron driver.

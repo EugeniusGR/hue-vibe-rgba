@@ -5,6 +5,7 @@
 import base64
 import fcntl
 import glob
+import itertools
 import json
 import math
 import os
@@ -432,12 +433,16 @@ class PcRgb(QObject):
             self.thread.start()
 
     def show(self, commands, full, soft=False, beat=None):
-        """Take setPilot parameters (one per bulb, at most two are used).
+        """Take setPilot parameters: one per bulb, or more for music, which zones take in turn.
 
         `full` is the bulb slider they were made with, so the PC can ignore it."""
         if not self.enabled or not commands:
             return
-        for n in range(2):
+        count = max(2, len(commands))  # zones take the colors in turn
+        if len(self.base) != count:
+            self.base = [self.base[n % len(self.base)] for n in range(count)]
+            self.level = [self.level[n % len(self.level)] for n in range(count)]
+        for n in range(count):
             p = commands[n % len(commands)]
             if p.get("state") is False:
                 self.level[n] = 0.0
@@ -467,7 +472,7 @@ class PcRgb(QObject):
 
     def _paint_again(self):
         self._put([tuple(min(255, round(c * self.level[n] * self.brightness)) for c in self.base[n])
-                   for n in range(2)])
+                   for n in range(len(self.base))])
 
     def restore(self):
         self.live = False
@@ -600,7 +605,7 @@ class PcRgb(QObject):
         step = 1 / max(1, len(following) - 1)
         colors, data = [], {}
         for n, (key, _, ident, part, size) in enumerate(zones):
-            color = own.get(key) or (frame[used.index(n) % 2] if frame and n in used else None)
+            color = own.get(key) or (frame[used.index(n) % len(frame)] if frame and n in used else None)
             if beat and frame and n in following:
                 # The beat also sweeps along the LEDs inside a zone, so it glides instead of jumping.
                 pulses, floor, now = beat
@@ -673,6 +678,8 @@ class PcRgb(QObject):
                     current = None
                 else:
                     now = time.monotonic()
+                    if soft and current and len(current) != len(frame):  # more or fewer colors: fade, don't jump
+                        current = [current[n % len(current)] for n in range(len(frame))]
                     current = ease(current, frame, min(now - last, 0.06)) if soft and current else frame
                     last = now
                     colors = [tuple(round(c) for c in color) for color in current]
@@ -910,8 +917,50 @@ def clip_palette(pixels):
         near = np.abs((hue - peak * 10 - 5 + 180) % 360 - 180) < 20
         color = (pixels[near] * weight[near, None]).sum(0) / weight[near].sum()
         top = color.max()
+        if colors and (top < 80 or (top - color.min()) / top < 0.35):
+            break  # a second color only if it really is one: not shading or a tint of grey or white
         colors.append(tuple(float(max(0.0, 255 - (top - c) * 255 / top * 1.6)) for c in color))
     return colors
+
+
+def clip_swatches(pixels, most=4):
+    """Up to `most` colors that cover a good part of a picture, for the PC's many zones.
+
+    Unlike clip_palette, pink next to red counts as its own color, and so does white.
+    Black and dark shading are left out: on a light they would only look like a dim other color."""
+    pixels = pixels.reshape(-1, 3).astype(float)
+    pixels = pixels[pixels.max(1) > 40]
+    if len(pixels) < 30:
+        return None
+    pixels = pixels[::max(1, len(pixels) // 3000)]
+    centres = [pixels[int((pixels.max(1) - pixels.min(1)).argmax())]]  # start from the most vivid
+    for _ in range(5):  # then the pixels least like the ones picked so far
+        far = np.min([((pixels - c) ** 2).sum(1) for c in centres], 0)
+        centres.append(pixels[int(far.argmax())])
+    centres = np.array(centres)
+    for _ in range(8):
+        group = ((pixels[:, None] - centres[None]) ** 2).sum(2).argmin(1)
+        centres = np.array([pixels[group == k].mean(0) if (group == k).any() else centres[k]
+                            for k in range(len(centres))])
+    share = np.bincount(group, minlength=len(centres)) / len(pixels)
+    vivid = (centres.max(1) - centres.min(1)) / np.maximum(centres.max(1), 1)
+    picked = []
+    for k in np.argsort(-share * (0.3 + vivid)):
+        colour = centres[k]
+        if share[k] < 0.04 or colour.max() < 90:  # a speck, or black and shading
+            continue
+        if all(np.abs(colour - other).sum() > 90 for other in picked):
+            picked.append(colour)
+        if len(picked) == most:
+            break
+    out = []
+    for colour in picked:
+        top = colour.max()
+        if (top - colour.min()) / top < 0.1:  # white or grey: a clean white light
+            out.append((255.0, 255.0, 255.0))
+        else:
+            out.append(tuple(float(max(0.0, 255 - (top - c) * 255 / top * 1.6)) for c in colour))
+    return out or None
 
 
 def scene_light(pixels):
@@ -946,6 +995,7 @@ class ClipColors:
 
     def __init__(self):
         self.colors, self.source = None, ""  # source: "video", "cover" or ""
+        self.many = None  # up to four colors for the PC's zones
         self.light = 1.0  # how light the video is right now; 1 without a video
         self.until = 0.0
         self.thread = None
@@ -958,9 +1008,10 @@ class ClipColors:
 
     def _run(self):
         bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, "hue-vibe-clip")
-        self.colors, self.source, self.light = None, "", 1.0
+        self.colors, self.many, self.source, self.light = None, None, "", 1.0
         window, cover, art, checked = None, None, "", 0.0
         before, motion, box = None, None, None
+        previous = time.monotonic()
         while time.monotonic() < self.until:
             started = time.monotonic()
             if started - checked > 2:
@@ -970,7 +1021,7 @@ class ClipColors:
                     before, motion, box = None, None, None
                 if url != art:
                     art, cover = url, self._cover(url)
-            found, source, light = None, "", 1.0
+            found, many, source, light = None, None, "", 1.0
             picture = self._capture(window) if window else None
             if picture is not None:
                 if before is not None and before.shape == picture.shape:
@@ -983,14 +1034,40 @@ class ClipColors:
                 if box:
                     # A black scene has no color of its own: keep the last one, darkened.
                     found, source = clip_palette(picture[box]) or self.colors or [(255, 255, 255)], "video"
+                    many = clip_swatches(picture[box]) or self.many or found
                     light = scene_light(picture[box])
             if not found:
-                found, source = cover, "cover" if cover else ""
+                found, many = cover or (None, None)
+                source = "cover" if cover else ""
             jump = source != self.source
             self._follow(found, jump)
+            self.many = self._blend(self.many, many, started - previous)
+            previous = started
             self.light = light if jump else self.light + (light - self.light) * 0.6
             self.source = source
             time.sleep(max(0.05, 0.2 - (time.monotonic() - started)))
+
+    SLOTS = 4  # PC colors; each zone keeps its slot for good
+    FADE = 0.8  # seconds a PC color takes to settle on a new one
+
+    def _blend(self, old, new, dt):
+        """Move each PC slot toward the new color closest to it, so zones never swap colors.
+
+        Every new color gets a slot of its own first; spare slots follow their nearest color."""
+        if not new:
+            return None
+        if not old:
+            return [tuple(new[n % len(new)]) for n in range(self.SLOTS)]
+        gap = lambda a, b: sum(abs(x - y) for x, y in zip(a, b))
+        new = new[:self.SLOTS]
+        slots = min(itertools.permutations(range(self.SLOTS), len(new)),
+                    key=lambda order: sum(gap(old[s], c) for s, c in zip(order, new)))
+        target = [None] * self.SLOTS
+        for s, c in zip(slots, new):
+            target[s] = c
+        target = [t or min(new, key=lambda c: gap(old[s], c)) for s, t in enumerate(target)]
+        k = 1 - math.exp(-dt / self.FADE)
+        return [tuple(x + (y - x) * k for x, y in zip(o, t)) for o, t in zip(old, target)]
 
     def _follow(self, found, jump):
         if not found or not self.colors or jump:
@@ -1059,8 +1136,10 @@ class ClipColors:
         if image.isNull():
             return None
         image = image.scaled(64, 64).convertToFormat(QImage.Format.Format_RGB888)
-        return clip_palette(np.frombuffer(image.constBits().asstring(64 * image.bytesPerLine()), np.uint8)
-                            .reshape(64, -1)[:, :192].reshape(64, 64, 3))
+        pixels = (np.frombuffer(image.constBits().asstring(64 * image.bytesPerLine()), np.uint8)
+                  .reshape(64, -1)[:, :192].reshape(64, 64, 3))
+        found = clip_palette(pixels)
+        return (found, clip_swatches(pixels) or found) if found else None
 
 
 OWN_NODE = "hue-vibe-rgba-listener"
@@ -1223,10 +1302,12 @@ class MusicMatch:
         self.gain = 2 ** ((percent - 50) / 50)
 
     def for_pc(self, dim):
-        """(two colors, beat) for the PC, where beats travel instead of flashing everywhere."""
+        """(two or more colors, beat) for the PC, where beats travel instead of flashing everywhere."""
         if self.mode == "beats":
-            found, floor = self.beat_colors(), 0.3
-            colors = [tuple(v * self.scene() for v in found[i % len(found)].getRgb()[:3]) for i in range(2)]
+            floor, many = 0.3, self.clip.many if self.copy_clip else None
+            found = many or [color.getRgb()[:3] for color in self.beat_colors()]
+            # The PC has more zones than there are bulbs, so it can show more of the video's colors.
+            colors = [tuple(v * self.scene() for v in found[i % len(found)]) for i in range(max(2, len(found)))]
         elif self.mode == "mood":
             floor = 0.6
             colors = [tuple(self.mood_color() * (0.55 + 0.45 * self.steady if self.steady else 0.12))] * 2
